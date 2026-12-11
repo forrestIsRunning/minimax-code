@@ -2,6 +2,7 @@ import { BUNNY_AGENT_NAME } from '@mavis/shared/agent-avatar';
 import { isBunnyVerdictGateEnabledInConfig } from '@mavis/config';
 import type { LocalMavisSessionAdapter } from '@mavis/agent-tools/desktop';
 import type { RuntimeConversation } from '@mavis/conversation-contract';
+import { settleInBackground } from '../../infra/async/settle.js';
 import type { LocalAgentService } from '../../service/agent/index.js';
 import {
   assignmentTaskId,
@@ -55,7 +56,6 @@ import {
   type AssignmentService,
   type AssignmentOptions,
   type AssignmentStatusOptions,
-  type DeliveryBaselineMerge,
 } from '../../service/assignment/index.js';
 import { SPACE_CONTEXT_NOTICE_HINT } from '../../service/coordinator-text/index.js';
 import { toAssignmentStateView } from './wire.js';
@@ -422,7 +422,10 @@ export function assignmentTools(
 
 interface SpaceContextToolOptions {
   /** Bunny rewrote a space summary itself; its next delta block does not report it. */
-  readonly written: (spaceId: string, written: { summary: string; revision: string }) => void;
+  readonly written: (
+    spaceId: string,
+    written: { summary: string; revision: string },
+  ) => Promise<void>;
   readonly worklines: BunnyWorklineService;
   readonly assignments: AssignmentService;
   readonly requireCaller: (id: string) => Promise<void>;
@@ -485,28 +488,38 @@ function spaceContextTools(
         ...(sections ? { sections, revision } : { summary: summary ?? '', revision }),
         ...(signal ? { signal } : {}),
       });
-      options.written(id, { summary: written.summary, revision: written.revision });
+      await options.written(id, { summary: written.summary, revision: written.revision });
       if (!written.changed) return { revision: written.revision, changed: false };
-      const openTasks = await openSpaceTasks(options.assignments, id);
+      const receipt = { revision: written.revision, changed: true };
+      let openTasks: Awaited<ReturnType<typeof openSpaceTasks>>;
+      try {
+        openTasks = await openSpaceTasks(options.assignments, id);
+      } catch {
+        return { ...receipt, hint: 'context.md 已更新，暂时无法列出未结束的任务。' };
+      }
       return openTasks.length
-        ? { revision: written.revision, changed: true, openTasks, hint: SPACE_CONTEXT_NOTICE_HINT }
-        : { revision: written.revision, changed: true, openTasks };
+        ? { ...receipt, openTasks, hint: SPACE_CONTEXT_NOTICE_HINT }
+        : { ...receipt, openTasks };
     },
   };
 }
 
 /** Records Bunny's own context.md writes and goal changes in the delivery baseline (spec 9.2). */
 function lateAbsorb() {
-  type Absorb = (key: string, change: string | null | DeliveryBaselineMerge) => void;
+  type Absorb = ReturnType<typeof composeBunnyStateDelivery>['absorb'];
   let absorb: Absorb | undefined;
   return {
     bind: (value: Absorb) => {
       absorb = value;
     },
-    context: (spaceId: string, written: { summary: string; revision: string }) =>
+    context: async (spaceId: string, written: { summary: string; revision: string }) =>
       absorb?.(spaceContextKey(spaceId), (delivered) => ownContextState(delivered, written)),
-    goal: (spaceId: string, goal: string) =>
-      absorb?.(spaceContextKey(spaceId), (delivered) => ownGoalState(delivered, goal)),
+    goal: (spaceId: string, goal: string) => {
+      if (!absorb) return;
+      settleInBackground(
+        absorb(spaceContextKey(spaceId), (delivered) => ownGoalState(delivered, goal)),
+      );
+    },
   };
 }
 
@@ -1058,8 +1071,9 @@ export function composeBunnyOwners(
       facts: createAssignmentFacts({
         sessions: sessionSystem,
         inspection: owners.turnSystem.inspection,
-        ...options.compatibility.peripherals,
-        ...(options.backgroundTasks ? { backgroundTasks: options.backgroundTasks } : {}),
+        permissions: options.compatibility.peripherals.permissions,
+        questionnaires: options.compatibility.peripherals.questionnaires,
+        backgroundTasks: options.backgroundTasks,
       }),
       events: options.eventBus,
       turnSources: { resolveTurnSource: turnSource },

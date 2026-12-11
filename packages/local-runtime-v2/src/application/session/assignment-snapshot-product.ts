@@ -171,7 +171,7 @@ export function composeBunnyStateDelivery(input: {
   /** What each main-conversation Turn was given and delivered (spec 17.1). */
   readonly trace?: AssignmentStateTrace;
   readonly nowMs: () => number;
-  /** A delivery baseline write that failed; the Turn goes on without it. */
+  /** Reports a failed delivery baseline write. */
   readonly failure?: (error: unknown) => void;
   /** The remote switches the compaction coordinator resolves (emergency rebuild spec 13). */
   readonly getBunnyContextConfig?: () => SegmentContextConfig | undefined;
@@ -240,18 +240,17 @@ export function composeBunnyStateDelivery(input: {
     },
   });
   /** A write Bunny or the system made itself: the current main conversation already knows. */
-  const absorb = (key: string, state: string | null | DeliveryBaselineMerge): void => {
-    settleInBackground(
-      (async () => {
-        try {
-          const root =
-            await input.sessionSystem.sessions.root.getRootSessionByAgent(BUNNY_AGENT_NAME);
-          baseline.absorb(root.sessionId, key, state, input.nowMs());
-        } catch (error) {
-          input.failure?.(error);
-        }
-      })(),
-    );
+  const absorb = async (
+    key: string,
+    state: string | null | DeliveryBaselineMerge,
+  ): Promise<void> => {
+    try {
+      const root = await input.sessionSystem.sessions.root.getRootSessionByAgent(BUNNY_AGENT_NAME);
+      baseline.absorb(root.sessionId, key, state, input.nowMs());
+    } catch (error) {
+      input.failure?.(error);
+      throw error;
+    }
   };
   return { delivery, absorb };
 }
