@@ -708,15 +708,24 @@ export async function createRuntimeServices(
     {
       options: {
         ...options,
+        // The V1 factory supplies sessionHandoff outside its service interface.
+        compatibility: options.compatibility as V1ServiceCompatibility & Pick<
+          Parameters<typeof composeBunnyUnlessUnavailable>[0]["options"]["compatibility"],
+          "sessionHandoff"
+        >,
         bunnyStore,
         bunnyDb,
         userInputTurns: lateBunny.userInputTurns,
         mayCoordinate: lateBunny.mayCoordinate,
-        backgroundTasks: undefined as any,
+        backgroundTasks: {
+          list: async (query) => ({
+            items: await options.compatibility.peripherals.backgroundTasks.list(query),
+          }),
+        },
         bindClosedTaskBackgroundRoute: () => {},
-      } as any,
+      },
       sessionSystem,
-      owners: owners as any,
+      owners,
       product,
       preparation,
       nowMs,

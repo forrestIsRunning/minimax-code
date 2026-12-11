@@ -10,20 +10,28 @@
  * other layer is production: real TurnSystem admission/abort, real background
  * task rows, real bash execution (a real OS process), real delivery scheduler.
  */
+import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 
 import { getConfigPath } from '@mavis/config';
+import { TURN_TERMINATING_TOOL_RESULT_DETAIL } from '@mavis/agent-core/tools';
 import { logger } from '@mavis/shared/local-runtime-logging/logger';
-import {
-  type CreatedLocalRuntimeHost,
-  type LocalRuntimeConfig,
-} from '@mavis/local-runtime';
+import { type LocalRuntimeConfig } from '@mavis/local-runtime';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { closeLocalRuntimeDb } from '../../../local-runtime/src/persistence/db.js';
+import { openBunnyStoreLazily } from '../../src/infra/db/bunny-store-open.js';
+import type { CreatedLocalRuntimeHost } from '../../src/local/host-contract.js';
 import { createLocalRuntimeHostV2ForTest } from '../../src/runtime.js';
+import * as assignments from '../../src/service/assignment/index.js';
+import {
+  parseSpaceContext,
+  RootSessionInvariantService,
+  spaceContextRevision,
+} from '../../src/service/session-system/index.js';
 
 interface ScriptedTurnInput {
   readonly sessionId: string;
@@ -46,7 +54,12 @@ interface ScriptedTurnInput {
           context: unknown,
           input: Record<string, unknown>,
           signal?: AbortSignal,
-        ): Promise<{ readonly details?: Record<string, unknown> }>;
+        ): Promise<{
+          readonly details?: Record<string, unknown>;
+          readonly text: string;
+          readonly isError?: boolean;
+          readonly terminate?: boolean;
+        }>;
       };
     }[];
   };
@@ -1487,6 +1500,423 @@ describe('session stop cascade switches: foreground subagent', () => {
   );
 });
 
+describe('Bunny assignments over the production V2 host', () => {
+  it(
+    'lists open assignments and protects conclusions while background work runs',
+    async () => {
+      const composition = vi.spyOn(assignments, 'initializeAssignments');
+      let runningTaskId: string | undefined;
+      try {
+        const liveHost = await createBunnyTestHost();
+        const cli = liveHost.cliService!;
+        const taskService = liveHost.apiHost.backgroundTaskService;
+        const [graph] = composition.mock.calls[0]!;
+        harness.scripts = [
+          async (input) => {
+            runningTaskId = await startBackgroundBash(input, 'sleep 600');
+          },
+        ];
+
+        await withBunnyTurn(liveHost, async (input) => {
+          const { space } = await createBunnySpace(input);
+          const newSession = async (title: string) =>
+            (
+              await graph.records.createSession({
+                agentName: 'mavis',
+                workspaceDir: join(dataDir!, 'workspace'),
+                title,
+              })
+            ).sessionId;
+          const running = await newSession('Running Bash');
+          const foreground = await newSession('Foreground Bash');
+          const foreign = await newSession('Foreign owner');
+          const stopped = await newSession('Stopped assignment');
+          const waiting = await newSession('Waiting assignment');
+          const queued = await newSession('Queued assignment');
+          // Let the real Turns finish so the classification depends on surviving tasks.
+          await (
+            await submitTestTurn(liveHost, running)
+          ).completion;
+          expect(runningTaskId).toBeDefined();
+          await (
+            await submitTestTurn(liveHost, foreground)
+          ).completion;
+
+          const now = Date.now();
+          for (const sessionId of [running, foreground, stopped, waiting, queued]) {
+            await graph.tasks.openInSpace(
+              sessionId,
+              {
+                assignerAgentName: 'bunny',
+                assignerSessionId: input.sessionId,
+                via: 'create',
+                reportBack: false,
+                depth: 1,
+                assignedAt: now,
+              },
+              space.id,
+            );
+          }
+          await graph.sessions.update(stopped, { status: 'aborted' });
+          for (const [taskId, ownerSessionId, executionMode] of [
+            ['foreground-bash', foreground, 'managed_foreground'],
+            ['foreign-bash', foreign, 'background'],
+            ['stopped-bash', stopped, 'background'],
+            ['waiting-bash', waiting, 'background'],
+          ] as const) {
+            await taskService.create({
+              taskId,
+              kind: 'bash',
+              status: 'running',
+              ownerSessionId,
+              metadata: { executionMode },
+              createdAt: now,
+              updatedAt: now,
+            });
+          }
+          const approval = new AbortController();
+          const handle = liveHost.apiHost.permissionRouteContext().approvalService.begin(
+            {
+              sessionId: waiting,
+              agentName: 'mavis',
+              turnId: 'waiting-turn',
+              toolName: 'bash',
+              ruleContents: [],
+              reason: 'Approval required',
+            },
+            approval.signal,
+          );
+          const approvalSettled = handle.promise.catch(() => undefined);
+          const list = vi.spyOn(taskService, 'list');
+          try {
+            const open = await cli.listBunnyOpenAssignments('bunny');
+            expect(
+              Object.fromEntries(open.map(({ sessionId, state }) => [sessionId, state])),
+            ).toEqual({
+              [foreground]: 'completed',
+              [running]: 'running',
+              [stopped]: 'stopped',
+              [waiting]: 'waiting_approval',
+              [queued]: 'queued',
+            });
+            for (const ownerSessionId of [foreground, running, waiting, queued]) {
+              expect(list).toHaveBeenCalledWith({
+                ownerSessionId,
+                statuses: ['running'],
+                limit: 20,
+                orderBy: 'updated_at',
+                order: 'desc',
+              });
+            }
+            expect(list.mock.calls.map(([query]) => query)).not.toContainEqual(
+              expect.objectContaining({
+                ownerSessionId: stopped,
+                statuses: ['running'],
+                limit: 20,
+              }),
+            );
+
+            // Both rounds have a result under review. Only the foreground one may close.
+            for (const sessionId of [running, foreground]) {
+              const assignment = (await graph.tasks.get(sessionId))!;
+              const round = (await graph.facts.lastTurn(sessionId))!;
+              const reportKey = `${sessionId}:${round.turnId}:${round.state}`;
+              await graph.tasks.recordReport(sessionId, assignment, {
+                reportKey,
+                review: {
+                  sessionId: input.sessionId,
+                  turnId: input.turnId,
+                  reportKey,
+                  summary: 'Ready for review.',
+                },
+              });
+            }
+            const summarize = (sessionId: string) =>
+              tool(input, 'assignment_summary').impl.execute(
+                input.toolConfig.context,
+                { items: [{ session_id: sessionId, summary: 'Checked result.' }] },
+                input.signal,
+              );
+            const refused = await summarize(running);
+            expect(refused.isError).toBe(true);
+            expect(JSON.parse(refused.text)).toMatchObject({
+              ok: false,
+              error: { code: 'ASSIGNMENT_BACKGROUND_RUNNING' },
+            });
+            expect((await graph.tasks.get(running))?.completion).toBeUndefined();
+            expect(JSON.parse((await summarize(foreground)).text)).toMatchObject({
+              ok: true,
+              result: { items: [{ sessionId: foreground, summary: 'Checked result.' }] },
+            });
+            expect(await cli.listBunnyOpenAssignments('bunny')).not.toContainEqual(
+              expect.objectContaining({ sessionId: foreground }),
+            );
+          } finally {
+            list.mockRestore();
+            approval.abort();
+            await approvalSettled;
+          }
+        });
+      } finally {
+        composition.mockRestore();
+        if (runningTaskId) await host?.apiHost.backgroundTaskService.stop(runningTaskId, 'test_cleanup');
+      }
+    },
+    HOST_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'returns a durable context revision when the post-write advisory list fails',
+    async () => {
+      const reviewEntered = deferred();
+      const releaseReview = deferred();
+      const cancelledSummary = 'Proposed change to cancel during review.';
+      const liveHost = await createBunnyTestHost(async (_url, init) => {
+        if (typeof init?.body === 'string' && init.body.includes(cancelledSummary)) {
+          reviewEntered.resolve();
+          await releaseReview.promise;
+        }
+        return Response.json({ errorCode: 0, action: 1, pass: true });
+      });
+      const store = openBunnyStoreLazily({ dataDir: dataDir! });
+      try {
+        await withBunnyTurn(liveHost, async (input) => {
+          const { space } = await createBunnySpace(input);
+          const { directory, revision } = await bunnyToolResponse<{
+            directory: string;
+            revision: string;
+          }>(input, 'bunny_task_space_context_read', { space_id: space.id });
+          const file = join(directory, 'context.md');
+          const baseline = new assignments.DeliveryBaselineRepository(store.db);
+          const baselineKey = assignments.spaceContextKey(space.id);
+          const now = Date.now();
+          baseline.advance(input.sessionId, {
+            full: true,
+            preparedAtMs: now,
+            nowMs: now,
+            updates: new Map([[baselineKey, JSON.stringify({ r: revision, s: {}, g: '' })]]),
+          });
+          const baselineRevision = () =>
+            JSON.parse(baseline.read(input.sessionId)!.get(baselineKey)!).r;
+          const write = (expectedRevision: string, summary: string, signal = input.signal) =>
+            tool(input, 'bunny_task_space_context_write').impl.execute(
+              input.toolConfig.context,
+              {
+                space_id: space.id,
+                revision: expectedRevision,
+                summary,
+                end_turn: true,
+              },
+              signal,
+            );
+
+          const committedSummary = 'First committed change.';
+          const expectedRevision = spaceContextRevision(committedSummary);
+          const list = vi.spyOn(assignments.AssignmentService.prototype, 'list');
+          const roots = RootSessionInvariantService.prototype;
+          const getRoot = roots.getRootSessionByAgent;
+          // A pending root lookup makes a detached baseline update observable.
+          const lookup = vi.spyOn(roots, 'getRootSessionByAgent').mockImplementationOnce(
+            async function (this: RootSessionInvariantService, agentName) {
+              await setImmediate();
+              return getRoot.call(this, agentName);
+            },
+          );
+          try {
+            let summaryAtAdvisoryRead: string | undefined;
+            let revisionAtAdvisoryRead: string | undefined;
+            list.mockImplementationOnce(async () => {
+              summaryAtAdvisoryRead = parseSpaceContext(readFileSync(file, 'utf8'));
+              revisionAtAdvisoryRead = baselineRevision();
+              throw new Error('Advisory task list unavailable');
+            });
+            const receipt = await write(revision, committedSummary);
+            expect(lookup).toHaveBeenCalledWith('bunny');
+            expect(list).toHaveBeenCalledWith('bunny', 10000);
+            expect(summaryAtAdvisoryRead).toBe(committedSummary);
+            expect(revisionAtAdvisoryRead).toBe(expectedRevision);
+            expect(receipt.isError).toBeUndefined();
+            expect(receipt.terminate).toBe(true);
+            expect(receipt.details?.[TURN_TERMINATING_TOOL_RESULT_DETAIL]).toBe(true);
+            const output = JSON.parse(receipt.text);
+            expect(output).toMatchObject({
+              ok: true,
+              response: {
+                revision: expectedRevision,
+                changed: true,
+                hint: expect.stringContaining('暂时无法列出未结束的任务'),
+              },
+            });
+            expect(output.response).not.toHaveProperty('openTasks');
+            expect(parseSpaceContext(await readFile(file, 'utf8'))).toBe(committedSummary);
+
+            const stale = await write(revision, 'Stale overwrite.');
+            expect(stale.isError).toBe(true);
+            expect(stale.terminate).toBeUndefined();
+            expect(JSON.parse(stale.text)).toMatchObject({
+              ok: false,
+              error: {
+                code: 'SPACE_CONTEXT_CONFLICT',
+                details: { current_revision: expectedRevision },
+              },
+            });
+            expect(parseSpaceContext(await readFile(file, 'utf8'))).toBe(committedSummary);
+
+            const nextSummary = 'Second committed change.';
+            const next = await write(output.response.revision, nextSummary);
+            const nextRevision = spaceContextRevision(nextSummary);
+            expect(JSON.parse(next.text)).toMatchObject({
+              ok: true,
+              response: { revision: nextRevision, changed: true, openTasks: [] },
+            });
+            const beforeCancellation = await readFile(file, 'utf8');
+            expect(parseSpaceContext(beforeCancellation)).toBe(nextSummary);
+            expect(baselineRevision()).toBe(nextRevision);
+
+            list.mockClear();
+            const controller = new AbortController();
+            const cancelled = write(nextRevision, cancelledSummary, controller.signal);
+            try {
+              await Promise.race([
+                reviewEntered.promise,
+                cancelled.then(() => {
+                  throw new Error('Context write completed before entering review');
+                }),
+              ]);
+              controller.abort();
+            } finally {
+              releaseReview.resolve();
+            }
+            await expect(cancelled).resolves.toMatchObject({ isError: true });
+            expect((await cancelled).terminate).toBeUndefined();
+            expect(await readFile(file, 'utf8')).toBe(beforeCancellation);
+            expect(baselineRevision()).toBe(nextRevision);
+            expect(list).not.toHaveBeenCalled();
+          } finally {
+            lookup.mockRestore();
+            list.mockRestore();
+          }
+        });
+      } finally {
+        releaseReview.resolve();
+        store.close();
+      }
+    },
+    HOST_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'fails the context write tool before reading advisory tasks when baseline persistence fails',
+    async () => {
+      const liveHost = await createBunnyTestHost();
+      await withBunnyTurn(liveHost, async (input) => {
+        const { space } = await createBunnySpace(input);
+        const { revision } = await bunnyToolResponse<{ revision: string }>(
+          input,
+          'bunny_task_space_context_read',
+          { space_id: space.id },
+        );
+        const persistenceFailure = new Error('Delivery baseline unavailable');
+        const absorb = vi
+          .spyOn(assignments.DeliveryBaselineRepository.prototype, 'absorb')
+          .mockImplementationOnce(() => {
+            throw persistenceFailure;
+          });
+        const list = vi.spyOn(assignments.AssignmentService.prototype, 'list');
+        try {
+          const result = await tool(input, 'bunny_task_space_context_write').impl.execute(
+            input.toolConfig.context,
+            {
+              space_id: space.id,
+              revision,
+              summary: 'Change with a failing delivery baseline.',
+              end_turn: true,
+            },
+            input.signal,
+          );
+          expect(absorb).toHaveBeenCalledWith(
+            input.sessionId,
+            assignments.spaceContextKey(space.id),
+            expect.any(Function),
+            expect.any(Number),
+          );
+          expect(result.isError).toBe(true);
+          expect(result.terminate).toBeUndefined();
+          expect(JSON.parse(result.text)).toMatchObject({
+            ok: false,
+            error: { message: persistenceFailure.message },
+          });
+          expect(list).not.toHaveBeenCalled();
+        } finally {
+          list.mockRestore();
+          absorb.mockRestore();
+        }
+      });
+    },
+    HOST_TEST_TIMEOUT_MS,
+  );
+});
+
+async function createBunnyTestHost(fetchImpl?: typeof fetch): Promise<CreatedLocalRuntimeHost> {
+  dataDir = await mkdtemp(join(tmpdir(), 'bunny-assignment-'));
+  await mkdir(join(dataDir, 'workspace'), { recursive: true });
+  host = await createHost(dataDir, fetchImpl);
+  return host;
+}
+
+function submitTestTurn(liveHost: CreatedLocalRuntimeHost, sessionId: string) {
+  return liveHost.apiHost.runtimeConversation!.ingress.submit({
+    sessionId,
+    source: 'api',
+    allowQueue: false,
+    message: { content: 'Check the fixture.', attachments: [] },
+  });
+}
+
+async function withBunnyTurn(
+  liveHost: CreatedLocalRuntimeHost,
+  check: (input: ScriptedTurnInput) => Promise<void>,
+) {
+  const { mainSessionId } = await liveHost.cliService!.getBunnyRoot();
+  const entered = deferred<ScriptedTurnInput>();
+  const release = deferred();
+  harness.scripts.unshift(async (input) => {
+    entered.resolve(input);
+    await release.promise;
+  });
+  const turn = await submitTestTurn(liveHost, mainSessionId);
+  try {
+    const input = await Promise.race([
+      entered.promise,
+      turn.completion.then(() => {
+        throw new Error('Bunny Turn completed before the scripted runner started');
+      }),
+    ]);
+    expect(input.sessionId).toBe(mainSessionId);
+    await check(input);
+  } finally {
+    release.resolve();
+    await turn.completion;
+  }
+}
+
+async function bunnyToolResponse<T>(
+  input: ScriptedTurnInput,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<T> {
+  const result = await tool(input, name).impl.execute(input.toolConfig.context, args, input.signal);
+  const output = JSON.parse(result.text);
+  expect(output).toMatchObject({ ok: true });
+  return output.response as T;
+}
+
+function createBunnySpace(input: ScriptedTurnInput) {
+  return bunnyToolResponse<{ space: { id: string } }>(input, 'bunny_task_space_create', {
+    name: 'Test space',
+  });
+}
+
 /**
  * The runtime records no child pid, so the command publishes its own shell pid.
  * That is the process group the cascade must actually kill.
@@ -1515,7 +1945,10 @@ async function expectTasksCanceled(
   );
 }
 
-async function createHost(hostDataDir: string): Promise<CreatedLocalRuntimeHost> {
+async function createHost(
+  hostDataDir: string,
+  fetchImpl: typeof fetch = async () => Response.json({ errorCode: 0, action: 1 }),
+): Promise<CreatedLocalRuntimeHost> {
   const config = {
     dataDir: hostDataDir,
     defaultModel: 'test/model',
@@ -1538,7 +1971,7 @@ async function createHost(hostDataDir: string): Promise<CreatedLocalRuntimeHost>
     capabilities: { cliEmbedded: true },
     configGetter: () => config,
     defaultWorkspaceDir: join(hostDataDir, 'workspace'),
-    fetchImpl: async () => Response.json({ errorCode: 0, action: 1 }),
+    fetchImpl,
   });
   try {
     // Every stop reads its switches from getConfigPath(), afresh. Host creation
