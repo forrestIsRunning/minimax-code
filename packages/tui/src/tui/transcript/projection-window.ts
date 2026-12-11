@@ -124,14 +124,15 @@ export class TranscriptProjectionWindow {
     appendOnly = false,
     establishing = false,
   ): TranscriptProjection {
+    const turnCount = source.turnCount;
     const limit = Math.max(2, normalizeLimit(this.maxCellsPerTurn));
     const cellBudget = Math.max(limit + 1, normalizeLimit(this.maxProjectedCells));
     // An established append-only window keeps every turn it already shows.
     const applyBudget = !appendOnly || establishing;
-    let effectiveFirstTurn = applyBudget ? source.turnCount : firstTurn;
+    let effectiveFirstTurn = applyBudget ? turnCount : firstTurn;
     let projectedCellCount = 0;
     for (
-      let turnIndex = source.turnCount - 1;
+      let turnIndex = turnCount - 1;
       applyBudget && turnIndex >= firstTurn;
       turnIndex -= 1
     ) {
@@ -152,7 +153,7 @@ export class TranscriptProjectionWindow {
     const projected: TranscriptCell[] = [];
     let foldedCells = 0;
     let visitedCells = 0;
-    for (let turnIndex = effectiveFirstTurn; turnIndex < source.turnCount; turnIndex += 1) {
+    for (let turnIndex = effectiveFirstTurn; turnIndex < turnCount; turnIndex += 1) {
       const range = source.turnRange(turnIndex);
       if (!range || range.end <= range.start) continue;
       const turnLength = range.end - range.start;
