@@ -32,6 +32,7 @@ import { renderTuiStructuredPreview } from './presentation/structured-preview.js
 import { renderTranscriptInspection } from './inspection.js';
 import { renderDeliveredAssets } from './delivered-assets.js';
 import {
+  getTuiThemeSnapshot,
   tuiChalk as chalk,
   tuiColors as colors,
   tuiMarkdownTheme as markdownTheme,
@@ -46,6 +47,8 @@ import {
 
 const ASSISTANT_ANCHOR_WIDTH = 2;
 const ASSISTANT_ANCHOR_MARKER = '●';
+const ANCHORED_ASSISTANT_MAX_ROWS = 1_024;
+const ANCHORED_ASSISTANT_MAX_UNITS = 524_288;
 const OSC133_ZONE_START = '\x1b]133;A\x07';
 const OSC133_ZONE_END = '\x1b]133;B\x07';
 const OSC133_ZONE_FINAL = '\x1b]133;C\x07';
@@ -65,14 +68,35 @@ const PTC_PROBLEM_CHILD_LIMIT = 3;
 /** Leave room for the program description before giving up on keeping the row metadata. */
 const MIN_PTC_DESCRIPTION_WIDTH = 8;
 
+interface AnchoredAssistantRow {
+  readonly input: string;
+  readonly output: string;
+}
+
+interface AnchoredAssistantMemo {
+  readonly cellId: string;
+  cell: WeakRef<TranscriptCell>;
+  readonly kind: TranscriptCell['kind'];
+  readonly status: TranscriptCell['status'];
+  readonly turnId: TranscriptCell['turnId'];
+  readonly sourceMessageId: TranscriptCell['sourceMessageId'];
+  readonly createdAtMs: number;
+  readonly width: number;
+  readonly theme: ReturnType<typeof getTuiThemeSnapshot>;
+  rows: AnchoredAssistantRow[];
+}
+
 export class TranscriptView implements Component {
   private readonly unitCache = new Map<string, TranscriptRenderedUnit>();
   private readonly replayCache = new TranscriptReplayCache();
   // Source-local revisions are meaningful only for this source, even after a frame reset.
   private previousSource: TranscriptProjectionSource | undefined;
+  private previousSourceRevision: number | undefined;
   private readonly markdownComponents = new Map<string, Markdown>();
   // The theme each cached component was built with; a different theme needs a fresh component.
   private readonly markdownThemes = new Map<string, typeof markdownTheme>();
+  /** Anchored interior prose from the last eligible streaming presentation. */
+  private anchoredAssistantMemo: AnchoredAssistantMemo | undefined;
   private frameCache:
     | {
         signature: string;
@@ -170,6 +194,7 @@ export class TranscriptView implements Component {
 
   invalidate(): void {
     this.streamingPresentation?.reset();
+    this.anchoredAssistantMemo = undefined;
     this.unitCache.clear();
     this.replayCache.clear();
     for (const markdown of this.markdownComponents.values()) markdown.invalidate();
@@ -198,6 +223,7 @@ export class TranscriptView implements Component {
   }
 
   private resetRetainedDocumentState(): void {
+    this.anchoredAssistantMemo = undefined;
     this.trimmedBeforeCellId = undefined;
     this.discardedRows = 0;
     this.stableRows = 0;
@@ -211,10 +237,28 @@ export class TranscriptView implements Component {
   render(width: number): string[] {
     const sourceCells = this.resolveCells();
     const normalizedWidth = Math.max(0, Math.floor(width));
+    const memo = this.anchoredAssistantMemo;
+    if (memo) {
+      const theme = getTuiThemeSnapshot();
+      if (
+        memo.width !== normalizedWidth ||
+        memo.theme.signature !== theme.signature ||
+        memo.theme.colorLevel !== theme.colorLevel
+      ) {
+        this.anchoredAssistantMemo = undefined;
+      }
+    }
     const source = Array.isArray(sourceCells)
       ? undefined
       : (sourceCells as TranscriptProjectionSource);
     const sourceRevision = source?.revision;
+    // A removal followed by reinsertion takes at least two source mutations.
+    // Across a gap, a replacement object can only establish a new memo owner.
+    const singleSourceMutation =
+      this.previousSource === source &&
+      this.previousSourceRevision !== undefined &&
+      sourceRevision === this.previousSourceRevision + 1;
+    this.previousSourceRevision = sourceRevision;
     if (this.previousSource !== source) {
       this.invalidate();
       this.resetRetainedDocumentState();
@@ -257,7 +301,29 @@ export class TranscriptView implements Component {
     }
     const trimmed = this.trimmedBeforeCellId !== undefined;
     const units = createRenderUnits(projectedCells);
-    const unitSignatures = units.map((unit) => renderUnitSignature(unit, source));
+    const owner = this.anchoredAssistantMemo;
+    const unitSignatures = units.map((unit) => {
+      if (
+        owner &&
+        unit.kind === 'cell' &&
+        unit.cell.id === owner.cellId
+      ) {
+        const replaced = owner.cell.deref() !== unit.cell;
+        if (
+          (replaced && !singleSourceMutation) ||
+          unit.cell.kind !== owner.kind ||
+          unit.cell.status !== owner.status ||
+          unit.cell.turnId !== owner.turnId ||
+          unit.cell.sourceMessageId !== owner.sourceMessageId ||
+          unit.cell.createdAtMs !== owner.createdAtMs
+        ) {
+          this.anchoredAssistantMemo = undefined;
+        } else if (replaced) {
+          owner.cell = new WeakRef(unit.cell);
+        }
+      }
+      return renderUnitSignature(unit, source);
+    });
     const frameSignature = `${presentationRevision}\u001C${
       projection.hiddenTurns
     }\u001C${appendOnly ? 'append' : 'window'}\u001C${
@@ -549,7 +615,7 @@ export class TranscriptView implements Component {
     const heldLines = streaming ? pacer?.held(key, normalizedWidth) : undefined;
     if (heldLines) return { lines: heldLines, held: true };
     const startedAtMs = pacer?.now() ?? 0;
-    const lines = this.renderAssistantLines(cell, key, normalizedWidth);
+    const lines = this.renderAssistantLines(cell, key, normalizedWidth, streaming);
     if (streaming && pacer) {
       pacer.commit(key, normalizedWidth, lines, pacer.now() - startedAtMs);
     }
@@ -560,8 +626,9 @@ export class TranscriptView implements Component {
     cell: TranscriptCell,
     key: string,
     normalizedWidth: number,
+    streaming: boolean,
   ): readonly string[] {
-    const theme = isMutableCell(cell) ? streamingMarkdownTheme : markdownTheme;
+    const theme = streaming ? streamingMarkdownTheme : markdownTheme;
     const content = projectAssistantContentForTerminal(cell.content);
     let markdown = this.markdownComponents.get(key);
     // Settling a streamed cell keeps its component when the theme is unchanged, so committed
@@ -578,12 +645,30 @@ export class TranscriptView implements Component {
     const contentWidth = Math.max(1, normalizedWidth - ASSISTANT_ANCHOR_WIDTH);
     const prose = markdown.render(contentWidth);
     const assets = renderDeliveredAssets(content.assets, contentWidth, this.workspaceDir);
-    return wrapSemanticMessageZone(
-      anchorAssistantLines(
-        prose.length > 0 && assets.length > 0 ? [...prose, '', ...assets] : [...prose, ...assets],
-        normalizedWidth,
-      ),
-    );
+    const lines =
+      prose.length > 0 && assets.length > 0 ? [...prose, '', ...assets] : [...prose, ...assets];
+    const interiorEnd = prose.length - 1;
+    if (!streaming || interiorEnd <= 1) {
+      if (streaming) this.anchoredAssistantMemo = undefined;
+      return wrapSemanticMessageZone(anchorAssistantLines(lines, normalizedWidth));
+    }
+    let memo = this.anchoredAssistantMemo;
+    if (memo?.cellId !== cell.id) {
+      memo = {
+        cellId: cell.id,
+        cell: new WeakRef(cell),
+        kind: cell.kind,
+        status: cell.status,
+        turnId: cell.turnId,
+        sourceMessageId: cell.sourceMessageId,
+        createdAtMs: cell.createdAtMs,
+        width: normalizedWidth,
+        theme: getTuiThemeSnapshot(),
+        rows: [],
+      };
+      this.anchoredAssistantMemo = memo;
+    }
+    return wrapSemanticMessageZone(anchorAssistantLines(lines, normalizedWidth, memo, interiorEnd));
   }
 
   private resolveCells(): readonly TranscriptCell[] | TranscriptProjectionSource {
@@ -619,6 +704,12 @@ export class TranscriptView implements Component {
       this.markdownThemes.delete(key);
     }
     this.streamingPresentation?.retain(activeUnitKeys);
+    if (
+      this.anchoredAssistantMemo &&
+      !activeUnitKeys.has(`cell:${this.anchoredAssistantMemo.cellId}`)
+    ) {
+      this.anchoredAssistantMemo = undefined;
+    }
   }
 }
 
@@ -1430,18 +1521,41 @@ function renderCell(
   return [...new Text(cell.content, 2, 0).render(width)];
 }
 
-function anchorAssistantLines(lines: readonly string[], width: number): string[] {
+function anchorAssistantLines(
+  lines: readonly string[],
+  width: number,
+  memo?: AnchoredAssistantMemo,
+  interiorEnd = 0,
+): string[] {
   if (lines.length === 0 || width <= 0) return [];
   const marker = chalk.hex(colors.text)(ASSISTANT_ANCHOR_MARKER);
-  return lines.map((line, index) => {
-    const prefix =
-      index === 0
-        ? width === 1
-          ? marker
-          : `${marker} `
-        : ' '.repeat(Math.min(ASSISTANT_ANCHOR_WIDTH, width));
-    return truncateToWidth(`${prefix}${line}`, width, '');
+  const firstPrefix = width === 1 ? marker : `${marker} `;
+  const indent = ' '.repeat(Math.min(ASSISTANT_ANCHOR_WIDTH, width));
+  const rows: AnchoredAssistantRow[] = [];
+  let retainedUnits = 0;
+  // Cache a leading run of interior prose. The first and last rows, the
+  // prose/asset separator, and every asset row take the ordinary path.
+  const cacheEnd = Math.min(interiorEnd, ANCHORED_ASSISTANT_MAX_ROWS + 1);
+  const anchored = lines.map((input, index) => {
+    if (index === 0) return truncateToWidth(`${firstPrefix}${input}`, width, '');
+    if (!memo || index >= cacheEnd || index !== rows.length + 1) {
+      return truncateToWidth(`${indent}${input}`, width, '');
+    }
+    const previous = memo.rows[index - 1];
+    const row =
+      previous?.input === input
+        ? previous
+        : { input, output: truncateToWidth(`${indent}${input}`, width, '') };
+    const units = retainedUnits + row.input.length + row.output.length;
+    if (units <= ANCHORED_ASSISTANT_MAX_UNITS) {
+      rows.push(row);
+      retainedUnits = units;
+      return row.output;
+    }
+    return row === previous ? truncateToWidth(`${indent}${input}`, width, '') : row.output;
   });
+  if (memo) memo.rows = rows;
+  return anchored;
 }
 
 /** A centered horizontal rule with a short label. */
