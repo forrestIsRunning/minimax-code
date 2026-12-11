@@ -31,7 +31,18 @@ import {
   estimateSemanticValueSize,
 } from '../packages/harness/src/agent-host/history/semantic-identity.js';
 import { DurableCanonicalHistoryStore } from '../packages/harness/src/agent-host/history/durable-canonical-history-store.js';
-import type { CanonicalHistoryChange } from '../packages/harness/src/agent-host/history/contracts.js';
+import type {
+  CanonicalHistoryChange,
+  CanonicalMessageIdentityHint,
+} from '../packages/harness/src/agent-host/history/contracts.js';
+import { planAppend } from '../packages/harness/src/engine/history/canonical/archive-plan.js';
+import type { CanonicalHistoryRecord } from '../packages/harness/src/engine/history/canonical/canonical-record.js';
+import {
+  assertAppendIdentityBoundary,
+  dropReplayedAppends,
+  planAppendRecords,
+  type CanonicalRecordChange,
+} from '../packages/harness/src/engine/history/canonical/record-identity.js';
 import { BpeTokenEstimator } from '../packages/agent-modules/context-manager/src/token-estimator.js';
 import { ensureCanonicalHistoryMaterialized } from '../packages/local-runtime-v2/src/service/session-system/messages/history/canonical-history-materializer.js';
 import { createSessionSystemCanonicalHistoryProvider } from '../packages/local-runtime-v2/src/service/session-system/messages/history/canonical-history-provider.js';
@@ -317,6 +328,285 @@ describe('streamed canonical history revisions', () => {
     expect(canonicalActiveHistoryRevision(pending)).toBe(expected);
     expect(() => canonicalHistoryRevision(pending)).toThrow('tool results');
     expect(() => canonicalActiveHistoryRevision([pending[0]!, pending[0]!])).toThrow();
+  });
+});
+
+describe('canonical append planning', () => {
+  const seed = 0x7ec0ffee;
+  const trialsPerScenario = 700;
+  const largeSizes = [63, 64, 65, 128];
+
+  function seededInt(initial: number): (limit: number) => number {
+    let state = initial;
+    return (limit) => {
+      state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+      return Math.floor((state / 2 ** 32) * limit);
+    };
+  }
+
+  function fixture(trial: number, random: ReturnType<typeof seededInt>) {
+    const batchSize = largeSizes[trial % 64] ?? 2 + random(7);
+    const messages = Array.from({ length: batchSize }, (_, index) => ({
+      role: random(2) === 0 ? 'user' : 'assistant',
+      timestamp: random(10_000),
+      content: `${index}/${random(10_000)} ${['', '中文🙂', '\ud800'][random(3)]}`,
+      metadata: { z: [null, random(10)], a: { value: random(2) === 0 } },
+    }));
+    const identityHints: CanonicalMessageIdentityHint[] = [];
+    for (const [index, message] of messages.entries()) {
+      if (index < 2) continue; // Keep the first two positions available for identity collisions.
+      const hint = random(4);
+      if (hint === 0) continue;
+      if (hint === 1 && message.role === 'user') {
+        identityHints.push({ index, source: 'display-user', messageId: `msg-user-v1-${index}` });
+      } else {
+        identityHints.push({
+          index,
+          source: hint === 2 ? 'internal-new' : 'preserved',
+          messageId: `msg-hinted-${index}`,
+        });
+      }
+    }
+    const change: CanonicalRecordChange = {
+      turnId: `turn-${random(1_000)}`,
+      reason: 'messageDelta',
+      messages,
+      identityHints,
+      operation: {
+        id: `operation-${random(10_000)}`,
+        kind: random(4) === 0 ? 'worktree-reminder' : 'append',
+      },
+    };
+    const incoming = planAppendRecords(change);
+    const first = incoming[0]!;
+    const second = incoming[1]!;
+    const unrelated = Array.from({ length: largeSizes[trial % 71] ?? random(9) }, (_, index) => ({
+      ...first,
+      message_id: `msg-unrelated-${index}`,
+      turn_id: `previous-${random(100)}`,
+    }));
+    return { change, incoming, first, second, unrelated };
+  }
+
+  function replay(record: CanonicalHistoryRecord): CanonicalHistoryRecord {
+    // Reverse the message key order to exercise canonical comparison on a separate object.
+    const message = Object.fromEntries(
+      Object.entries(record.message).reverse(),
+    ) as CanonicalHistoryRecord['message'];
+    return { ...record, message };
+  }
+
+  function conflict(record: CanonicalHistoryRecord): CanonicalHistoryRecord {
+    return { ...record, message: { ...record.message, content: 'different' } };
+  }
+
+  function matchingIncomingId(
+    input: ReturnType<typeof fixture>,
+    sameMessage: boolean,
+  ): CanonicalRecordChange {
+    const { change, first } = input;
+    return {
+      ...change,
+      messages: sameMessage
+        ? [first.message, replay(first).message, ...change.messages.slice(2)]
+        : change.messages,
+      identityHints: [
+        { index: 1, source: 'preserved', messageId: first.message_id },
+        ...(change.identityHints ?? []),
+      ],
+    };
+  }
+
+  function baselineAppend(
+    existing: readonly CanonicalHistoryRecord[],
+    change: CanonicalRecordChange,
+  ) {
+    const appended = dropReplayedAppends(existing, planAppendRecords(change));
+    assertAppendIdentityBoundary(existing, appended);
+    return appended;
+  }
+
+  function outcome(run: () => CanonicalHistoryRecord[]) {
+    try {
+      return { records: run() };
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      return { error: { constructor: error.constructor, message: error.message } };
+    }
+  }
+
+  const hint: CanonicalMessageIdentityHint = {
+    index: 0,
+    source: 'preserved',
+    messageId: 'msg-provided',
+  };
+  const malformedHints: readonly (readonly CanonicalMessageIdentityHint[])[] = [
+    [{ ...hint, index: -1 }],
+    [{ ...hint, index: 1.5 }],
+    [{ ...hint, index: NaN }],
+    [hint, { ...hint, messageId: 'msg-duplicate-index' }],
+    [hint, { ...hint, index: 1 }],
+    [{ ...hint, messageId: '' }],
+    [{ ...hint, source: 'display-user' }],
+    [{ ...hint, source: 'internal-new', messageId: 'msg-user-v1-invalid' }],
+    [{ ...hint, source: 'invalid' as CanonicalMessageIdentityHint['source'] }],
+  ];
+
+  const scenarios: Array<{
+    name: string;
+    prepare: (
+      input: ReturnType<typeof fixture>,
+      random: ReturnType<typeof seededInt>,
+    ) => {
+      existing?: readonly CanonicalHistoryRecord[];
+      change?: CanonicalRecordChange;
+    };
+  }> = [
+    { name: 'new identities', prepare: () => ({}) },
+    {
+      name: 'fully replayed batches',
+      prepare: ({ incoming }) => ({ existing: incoming.map(replay) }),
+    },
+    {
+      name: 'mixed retained and replayed records',
+      prepare: ({ incoming }, random) => ({
+        existing: incoming
+          .filter((_, index) => index === 0 || (index > 1 && random(2) === 0))
+          .map(replay),
+      }),
+    },
+    {
+      name: 'marker-only differences',
+      prepare: ({ first }) => ({
+        existing: [
+          {
+            ...first,
+            history_artifact: {
+              schemaVersion: 1,
+              generation: 1,
+              producedBy: 'tool_archive',
+              parentSnapshot: {
+                generation: 0,
+                compactionId: 'previous',
+                revision: `sha256:${'0'.repeat(64)}`,
+              },
+            },
+          },
+        ],
+      }),
+    },
+    {
+      name: 'envelope-only turn_id conflict',
+      prepare: ({ first }) => ({
+        existing: [
+          {
+            ...first,
+            turn_id: `${first.turn_id ?? 'turn'}-different`,
+          },
+        ],
+      }),
+    },
+    {
+      name: 'envelope-only turn_config conflict',
+      prepare: ({ first }) => ({
+        existing: [
+          {
+            ...first,
+            turn_config: first.turn_config
+              ? undefined
+              : { model: 'conflict-model' },
+          },
+        ],
+      }),
+    },
+    {
+      name: 'duplicate stored identities with an unchanged last record',
+      prepare: ({ first }) => ({ existing: [conflict(first), replay(first)] }),
+    },
+    {
+      name: 'duplicate stored identities with a conflicting last record',
+      prepare: ({ first }) => ({ existing: [replay(first), conflict(first)] }),
+    },
+    {
+      name: 'first incoming conflict when several records conflict',
+      prepare: ({ incoming }, random) => {
+        const index = random(incoming.length - 1);
+        return { existing: [conflict(incoming[index + 1]!), conflict(incoming[index]!)] };
+      },
+    },
+    {
+      name: 'unchanged duplicate incoming identities',
+      prepare: (input, random) => ({
+        change: matchingIncomingId(input, true),
+        existing: random(2) === 0 ? [] : [replay(input.first)],
+      }),
+    },
+    {
+      name: 'conflicting duplicate incoming identities',
+      prepare: (input) => ({ change: matchingIncomingId(input, false) }),
+    },
+    {
+      name: 'malformed hints',
+      prepare: ({ change, first }, random) => ({
+        change: { ...change, identityHints: malformedHints[random(malformedHints.length)]! },
+        existing: [conflict(first)],
+      }),
+    },
+    {
+      name: 'empty deltas',
+      prepare: ({ change, first }, random) => ({
+        change: { ...change, messages: [], identityHints: random(2) === 0 ? [] : undefined },
+        existing: [first],
+      }),
+    },
+    {
+      name: 'empty deltas with invalid hints',
+      prepare: ({ change }) => ({ change: { ...change, messages: [], identityHints: [hint] } }),
+    },
+    {
+      name: 'later replay serialization failures before the identity boundary',
+      prepare: ({ first, second }) => ({
+        existing: [conflict(first), { ...second, message: { ...second.message, content: 1n } }],
+      }),
+    },
+    {
+      name: 'singleton batches',
+      prepare: ({ change, first }, random) => ({
+        change: { ...change, messages: [first.message], identityHints: undefined },
+        existing: random(2) === 0 ? [] : [replay(first)],
+      }),
+    },
+    {
+      name: 'random mixtures of new, conflicting and replayed records',
+      prepare: ({ incoming }, random) => ({
+        existing: incoming.flatMap((record) => {
+          const kind = random(4);
+          if (kind === 0) return [];
+          if (kind === 1) return [replay(record)];
+          if (kind === 2) return [conflict(record)];
+          return [conflict(record), replay(record)];
+        }),
+      }),
+    },
+  ];
+
+  it.each(scenarios)('matches the original planner for $name', ({ name, prepare }) => {
+    const random = seededInt(seed);
+    for (let trial = 0; trial < trialsPerScenario; trial += 1) {
+      const input = fixture(trial, random);
+      const { change = input.change, existing = [] } = prepare(input, random);
+      const position = random(input.unrelated.length + 1);
+      const history = [
+        ...input.unrelated.slice(0, position),
+        ...existing,
+        ...input.unrelated.slice(position),
+      ];
+      const expected = outcome(() => baselineAppend(history, change));
+      expect(
+        outcome(() => planAppend(history, change)),
+        `${name}, seed ${seed}, trial ${trial}`,
+      ).toStrictEqual(expected);
+    }
   });
 });
 
