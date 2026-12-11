@@ -102,8 +102,21 @@ export function planAppend(
   existing: readonly CanonicalHistoryRecord[],
   change: CanonicalRecordChange,
 ): CanonicalHistoryRecord[] {
-  const appended = dropReplayedAppends(existing, planAppendRecords(change));
-  assertAppendIdentityBoundary(existing, appended);
+  const incoming = planAppendRecords(change);
+  if (incoming.length === 0) return incoming;
+
+  const incomingIds = new Set(incoming.map(({ message_id }) => message_id));
+  const matchingById = new Map<string, CanonicalHistoryRecord>();
+  for (const record of existing) {
+    if (incomingIds.has(record.message_id)) {
+      // Replay compares against the last stored record when an ID occurs twice.
+      matchingById.set(record.message_id, record);
+    }
+  }
+
+  const matching = [...matchingById.values()];
+  const appended = dropReplayedAppends(matching, incoming);
+  assertAppendIdentityBoundary(matching, appended);
   return appended;
 }
 
