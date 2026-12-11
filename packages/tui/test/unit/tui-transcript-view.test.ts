@@ -1,17 +1,25 @@
 import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
-import { visibleWidth } from '../../src/tui/rendering/text.js';
-import { getCapabilities, setCapabilities } from '../../src/tui/engine/public.js';
-import { describe, expect, it } from 'vitest';
+import { truncateToWidth, visibleWidth } from '../../src/tui/rendering/text.js';
+import { getCapabilities, Markdown, setCapabilities } from '../../src/tui/engine/public.js';
+import { describe, expect, it, vi } from 'vitest';
+import { projectAssistantContentForTerminal } from '../../src/application/assistant-content.js';
 import { TranscriptView, resolveTuiDecisionColor } from '../../src/tui/transcript/view.js';
-import { createTranscriptCell } from '../../src/tui/transcript/model.js';
+import { createTranscriptCell, type TranscriptCell } from '../../src/tui/transcript/model.js';
 import { TranscriptStore } from '../../src/tui/transcript/store.js';
+import { StreamingPresentationPacer } from '../../src/tui/transcript/streaming-presentation.js';
+import { renderDeliveredAssets } from '../../src/tui/transcript/delivered-assets.js';
+import { wrapLiteralUserText } from '../../src/tui/transcript/presentation/literal-text.js';
+import { TranscriptVisibilityProjection } from '../../src/tui/transcript/presentation/visibility.js';
 import { sanitizeTerminalText } from '../../src/tui/rendering/terminal-text.js';
 import {
   applyTuiRenderTheme,
   createTuiChalk,
   getTuiThemeSnapshot,
+  tuiChalk,
   tuiColors,
+  tuiMarkdownTheme,
+  tuiStreamingMarkdownTheme,
 } from '../../src/tui/theme/runtime.js';
 import { MINIMAX_CODE_DARK_THEME, MINIMAX_CODE_LIGHT_THEME } from '../../src/tui/theme/palettes.js';
 
@@ -19,6 +27,86 @@ const previewDisplayModes = {
   revision: 0,
   resolveMainDisplayMode: () => 'preview' as const,
 };
+
+function anchoredMemoState(view: TranscriptView) {
+  return view as unknown as {
+    anchoredAssistantMemo?: {
+      rows: { input: string; output: string }[];
+    };
+  };
+}
+
+function streamingClock() {
+  let time = 0;
+  const timers = new Map<() => void, number>();
+  return {
+    now: () => time,
+    setTimeout(callback: () => void, delayMs: number) {
+      timers.set(callback, time + delayMs);
+      return callback;
+    },
+    clearTimeout(handle: unknown) {
+      timers.delete(handle as () => void);
+    },
+    advance(ms: number) {
+      time += ms;
+      for (const [callback, due] of timers) {
+        if (due <= time) {
+          timers.delete(callback);
+          callback();
+        }
+      }
+    },
+    pending: () => timers.size,
+  };
+}
+
+function referenceMessageZone(rows: readonly string[]) {
+  return rows.map((row, index) => {
+    const start = index === 0 ? '\x1b]133;A\x07' : '';
+    const end = index === rows.length - 1 ? '\x1b]133;B\x07\x1b]133;C\x07' : '';
+    return `${start}${end}${row}`;
+  });
+}
+
+function renderUncachedAssistant(cell: TranscriptCell, width: number) {
+  const streaming = cell.status === 'running';
+  const { text, assets } = projectAssistantContentForTerminal(cell.content);
+  const bodyWidth = Math.max(1, width - 2);
+  const color = tuiChalk.hex(tuiColors.text);
+  const theme = streaming ? tuiStreamingMarkdownTheme : tuiMarkdownTheme;
+  const markdown = new Markdown(text, 0, 0, theme, { color });
+  const prose = markdown.render(bodyWidth);
+  const receipts = renderDeliveredAssets(assets, bodyWidth);
+  const rows = [...prose, ...(prose.length && receipts.length ? [''] : []), ...receipts];
+  const firstPrefix = width === 1 ? color('●') : `${color('●')} `;
+  const indent = ' '.repeat(Math.min(2, width));
+  const lines = referenceMessageZone(
+    rows.map((row, index) =>
+      truncateToWidth(`${index === 0 ? firstPrefix : indent}${row}`, width, ''),
+    ),
+  );
+  return { lines, stableRows: streaming ? markdown.getStableLineCount() : lines.length };
+}
+
+function renderReferencePrompt(content: string, width: number) {
+  const pad = ' '.repeat(width);
+  const marker = tuiChalk.bold.hex(tuiColors.signal)('› ');
+  const rows = wrapLiteralUserText(content, Math.max(1, width - 4)).map((row, index) => {
+    const clipped = truncateToWidth(`${index === 0 ? ` ${marker}` : '   '}${row}`, width, '');
+    return `${clipped}${pad.slice(visibleWidth(clipped))}`;
+  });
+  const background = tuiChalk.bgHex(tuiColors.userMessageBg);
+  return referenceMessageZone([pad, ...rows, pad].map((row) => background(row)));
+}
+
+function renderAgainstUncachedAssistant(view: TranscriptView, cell: TranscriptCell, width: number) {
+  const lines = view.render(width);
+  const reference = renderUncachedAssistant(cell, width);
+  expect(lines).toEqual(reference.lines);
+  expect(view.getStableRowCount()).toBe(reference.stableRows);
+  return lines;
+}
 
 describe('TranscriptView', () => {
   it('renders Hook warning titles and multiline text without terminal controls', () => {
@@ -631,6 +719,358 @@ describe('TranscriptView', () => {
       expect(line).not.toContain(color.hex(MINIMAX_CODE_DARK_THEME.colors.signal)('●'));
     } finally {
       applyTuiRenderTheme(originalPalette, original.colorLevel);
+    }
+  });
+
+  it('matches uncached assistant frames and pacing through streaming changes', () => {
+    const originalTheme = getTuiThemeSnapshot();
+    const originalPalette =
+      originalTheme.appearance === 'light' ? MINIMAX_CODE_LIGHT_THEME : MINIMAX_CODE_DARK_THEME;
+    const originalCapabilities = getCapabilities();
+    const viewClock = streamingClock();
+    const referenceClock = streamingClock();
+    const requestRender = vi.fn();
+    const referenceRequestRender = vi.fn();
+    const renderCostMs = 24;
+    const commit = StreamingPresentationPacer.prototype.commit;
+    const pacedCommit = vi.spyOn(StreamingPresentationPacer.prototype, 'commit');
+    pacedCommit.mockImplementation(function (this: StreamingPresentationPacer, key, width, lines) {
+      commit.call(this, key, width, lines, renderCostMs);
+    });
+    const assistant = createTranscriptCell({
+      id: 'stream',
+      kind: 'assistant',
+      status: 'running',
+      content: [
+        '## 中文标题 👩🏽‍💻',
+        '**粗体** and [inline link](https://example.test/inline).',
+        'See [说明][docs]. \x1b[8mVisible\x1b[0m\x1b]2;FORGED_TITLE\x07',
+        'Another paragraph.',
+        'Unfinished',
+      ].join('\n\n'),
+      createdAtMs: 2,
+    });
+    const prompt = createTranscriptCell({
+      id: 'request',
+      kind: 'user',
+      status: 'succeeded',
+      content: 'Show me a report',
+      createdAtMs: 1,
+    });
+    const store = new TranscriptStore([prompt, assistant]);
+    const view = new TranscriptView(store, {
+      appendOnly: () => true,
+      requestRender,
+      streamingPresentationClock: viewClock,
+    });
+    const referencePacer = new StreamingPresentationPacer(referenceRequestRender, referenceClock);
+    let referenceFrame:
+      | (ReturnType<typeof renderUncachedAssistant> & { width: number; cell: TranscriptCell })
+      | undefined;
+
+    // Compose the fixture's two message zones directly from the lower-level renderers.
+    const renderReference = (width: number) => {
+      const promptLines = renderReferencePrompt(prompt.content, width);
+      const cell = store.get(assistant.id);
+      if (!cell) {
+        referencePacer.release(assistant.id);
+        referenceFrame = undefined;
+        return { lines: promptLines, stableRows: promptLines.length };
+      }
+      const streaming = cell.status === 'running';
+      if (!streaming) referencePacer.release(cell.id);
+      const unchanged =
+        referenceFrame?.width === width &&
+        referenceFrame.cell.content === cell.content &&
+        referenceFrame.cell.kind === cell.kind &&
+        referenceFrame.cell.status === cell.status;
+      if (!referenceFrame || (!unchanged && !(streaming && referencePacer.held(cell.id, width)))) {
+        referenceFrame = { ...renderUncachedAssistant(cell, width), width, cell };
+        if (streaming) referencePacer.commit(cell.id, width, referenceFrame.lines, renderCostMs);
+      }
+      const lines = [...promptLines, ' ', ...referenceFrame.lines];
+      const stableRows =
+        referenceFrame.stableRows > 0
+          ? promptLines.length + 1 + referenceFrame.stableRows
+          : promptLines.length;
+      return { lines, stableRows };
+    };
+    const memoizedLink = () =>
+      anchoredMemoState(view).anchoredAssistantMemo?.rows.find((row) =>
+        row.input.includes('inline link'),
+      );
+    const render = (width = 56) => {
+      const lines = view.render(width);
+      const reference = renderReference(width);
+      expect(lines).toEqual(reference.lines);
+      expect(view.getStableRowCount()).toBe(reference.stableRows);
+      expect(viewClock.pending()).toBe(referenceClock.pending());
+      expect(requestRender).toHaveBeenCalledTimes(referenceRequestRender.mock.calls.length);
+      return lines;
+    };
+    const advance = (ms: number) => {
+      viewClock.advance(ms);
+      referenceClock.advance(ms);
+    };
+    const intervalMs = 2 * renderCostMs;
+    const streamed = `${assistant.content} update`;
+    const withAssets = [
+      streamed,
+      '[docs]: https://example.test/reference',
+      '<deliver-assets><media src="/workspace/chart.png" caption="Chart 中文 👋" />' +
+        '<media src="/workspace/notes.txt" /></deliver-assets>',
+    ].join('\n\n');
+
+    setCapabilities({ ...originalCapabilities, hyperlinks: true });
+    applyTuiRenderTheme(MINIMAX_CODE_DARK_THEME, 3);
+    try {
+      const first = render();
+      const unchangedInterior = memoizedLink();
+      expect(unchangedInterior).toBeDefined();
+      expect(first.join('\n')).toContain('\x1b]8;;https://example.test/inline\x1b\\');
+      expect(first.join('\n')).toContain('\x1b]133;A\x07');
+      expect(first.join('\n')).toContain('\x1b[');
+      expect(stripVTControlCharacters(first.join('\n'))).toContain('[说明][docs]');
+      expect(first.join('\n')).not.toContain('FORGED_TITLE');
+
+      store.upsert({ id: assistant.id, content: streamed });
+      expect(render()).toEqual(first);
+      expect(viewClock.pending()).toBe(1);
+      advance(intervalMs - 1);
+      expect(render()).toEqual(first);
+      expect(requestRender).not.toHaveBeenCalled();
+      advance(1);
+      expect(stripVTControlCharacters(render().join('\n'))).toContain('Unfinished update');
+      expect(memoizedLink()).toBe(unchangedInterior);
+      expect(requestRender).toHaveBeenCalledOnce();
+      expect(viewClock.pending()).toBe(0);
+
+      store.upsert({ id: assistant.id, content: withAssets });
+      expect(render().join('\n')).not.toContain('https://example.test/reference');
+      expect(viewClock.pending()).toBe(1);
+      advance(intervalMs);
+      const withReference = render();
+      expect(withReference.join('\n')).toContain('\x1b]8;;https://example.test/reference\x1b\\');
+      expect(withReference.at(-1)).toMatch(/^\x1b\]133;B\x07\x1b\]133;C\x07/u);
+      expect(memoizedLink()).toBe(unchangedInterior);
+
+      const resizedContent = `${withAssets}\n\nResize update`;
+      store.upsert({ id: assistant.id, content: resizedContent });
+      expect(render()).toEqual(withReference);
+      expect(viewClock.pending()).toBe(1);
+      for (const width of [1, 2, 15]) {
+        expect(render(width).every((line) => visibleWidth(line) <= width)).toBe(true);
+      }
+      expect(viewClock.pending()).toBe(0);
+      const resized = render();
+      const resizedRaw = resized.join('\n');
+      expect(resizedRaw).toContain('\x1b]8;;https://example.test/reference\x1b\\');
+      expect(resizedRaw).toContain(`\x1b]8;;${pathToFileURL('/workspace/chart.png').href}\x1b\\`);
+      const resizedPlain = resized.map((line) => stripVTControlCharacters(line));
+      expect(resizedPlain.join('\n')).toContain('Chart 中文 👋');
+      expect(resizedPlain.join('\n')).toContain('Resize update');
+      const resizedInterior = memoizedLink();
+      expect(resizedInterior?.input).toBe(unchangedInterior?.input);
+      expect(resizedInterior).not.toBe(unchangedInterior);
+      const assistantStart = resizedPlain.findIndex((line) => line.startsWith('● '));
+      const assetStart = resizedPlain.findIndex((line) => line.includes('Created  chart.png'));
+      expect(assistantStart).toBeGreaterThanOrEqual(0);
+      expect(assetStart).toBeGreaterThan(assistantStart + 2);
+      expect(resizedPlain[assetStart - 2]?.trimEnd()).toBe('  Resize update');
+      expect(resizedPlain[assetStart - 1]).toBe('  ');
+      expect(resizedPlain.slice(assetStart)).toEqual([
+        '  Created  chart.png ↗  ·  Chart 中文 👋',
+        '           notes.txt ↗',
+      ]);
+      expect(anchoredMemoState(view).anchoredAssistantMemo?.rows.map((row) => row.output)).toEqual(
+        resized.slice(assistantStart + 1, assetStart - 2),
+      );
+
+      store.upsert({ id: assistant.id, content: `${resizedContent}\n\nTheme update` });
+      expect(render()).toEqual(resized);
+      expect(viewClock.pending()).toBe(1);
+      applyTuiRenderTheme(MINIMAX_CODE_LIGHT_THEME, 3);
+      view.invalidate();
+      referencePacer.reset();
+      referenceFrame = undefined;
+      expect(anchoredMemoState(view).anchoredAssistantMemo).toBeUndefined();
+      const themed = render();
+      expect(themed).not.toEqual(resized);
+      expect(stripVTControlCharacters(themed.join('\n'))).toContain('Theme update');
+      expect(memoizedLink()).toBeDefined();
+      expect(memoizedLink()).not.toBe(resizedInterior);
+      expect(viewClock.pending()).toBe(0);
+
+      const finalContent = `${withAssets}\n\nFinal answer`;
+      store.upsert({ id: assistant.id, content: finalContent });
+      expect(render()).toEqual(themed);
+      store.upsert({ id: assistant.id, status: 'succeeded' });
+      const settled = render();
+      expect(stripVTControlCharacters(settled.join('\n'))).toContain('Final answer');
+      expect(view.getStableRowCount()).toBe(settled.length);
+      expect(viewClock.pending()).toBe(0);
+      expect(anchoredMemoState(view).anchoredAssistantMemo).toBeUndefined();
+
+      store.upsert({ id: assistant.id, kind: 'assistant-preamble', status: 'running' });
+      render();
+      expect(anchoredMemoState(view).anchoredAssistantMemo).toBeDefined();
+      store.upsert({ id: assistant.id, content: 'Replacement preamble' });
+      render();
+      expect(viewClock.pending()).toBe(1);
+      store.remove(assistant.id);
+      render();
+      expect(anchoredMemoState(view).anchoredAssistantMemo).toBeUndefined();
+      expect(viewClock.pending()).toBe(0);
+
+      store.upsert({
+        ...assistant,
+        kind: 'assistant-preamble',
+        content: `${finalContent}\n\nReinserted`,
+      });
+      expect(stripVTControlCharacters(render().join('\n'))).toContain('Reinserted');
+      advance(intervalMs);
+      expect(requestRender).toHaveBeenCalledTimes(2);
+      expect(referenceRequestRender).toHaveBeenCalledTimes(2);
+    } finally {
+      view.dispose();
+      referencePacer.reset();
+      pacedCommit.mockRestore();
+      setCapabilities(originalCapabilities);
+      applyTuiRenderTheme(originalPalette, originalTheme.colorLevel);
+    }
+    expect(anchoredMemoState(view).anchoredAssistantMemo).toBeUndefined();
+  });
+
+  it('drops anchored rows when an array source replaces a message with identical content', () => {
+    const original = createTranscriptCell({
+      id: 'stream',
+      kind: 'assistant',
+      status: 'running',
+      content: 'First paragraph.\n\nSecond paragraph.\n\nThird paragraph.',
+      createdAtMs: 1,
+      sourceMessageId: 'original-message',
+    });
+    let cell = original;
+    const view = new TranscriptView(() => [cell]);
+    const first = renderAgainstUncachedAssistant(view, cell, 60);
+    const originalRow = anchoredMemoState(view).anchoredAssistantMemo?.rows[0];
+    expect(originalRow).toBeDefined();
+
+    cell = { ...original, sourceMessageId: 'replacement-message' };
+    expect(renderAgainstUncachedAssistant(view, cell, 60)).toEqual(first);
+    expect(anchoredMemoState(view).anchoredAssistantMemo).toBeUndefined();
+
+    cell = { ...original, content: `${original.content} updated` };
+    renderAgainstUncachedAssistant(view, cell, 60);
+    expect(anchoredMemoState(view).anchoredAssistantMemo?.rows[0]).toEqual(originalRow);
+    expect(anchoredMemoState(view).anchoredAssistantMemo?.rows[0]).not.toBe(originalRow);
+  });
+
+  it.each([
+    { action: 'removal', replace: (store: TranscriptStore, id: string) => store.remove(id) },
+    { action: 'reset', replace: (store: TranscriptStore) => store.clear() },
+  ])('drops anchored rows after $action and reinsertion between renders', ({ replace }) => {
+    const assistant = createTranscriptCell({
+      id: 'stream',
+      kind: 'assistant',
+      status: 'running',
+      content: 'First paragraph.\n\nSecond paragraph.\n\nThird paragraph.',
+      createdAtMs: 1,
+      sourceMessageId: 'message',
+      turnId: 'turn',
+    });
+    const store = new TranscriptStore([assistant]);
+    const view = new TranscriptView(new TranscriptVisibilityProjection(store));
+    renderAgainstUncachedAssistant(view, assistant, 60);
+    const originalRow = anchoredMemoState(view).anchoredAssistantMemo?.rows[0];
+    expect(originalRow).toBeDefined();
+
+    const streamed = store.upsert({ id: assistant.id, content: `${assistant.content} update` });
+    renderAgainstUncachedAssistant(view, streamed, 60);
+    expect(anchoredMemoState(view).anchoredAssistantMemo?.rows[0]).toBe(originalRow);
+
+    replace(store, assistant.id);
+    const replacement = store.upsert({ ...assistant, content: `${assistant.content} replacement` });
+    const lines = renderAgainstUncachedAssistant(view, replacement, 60);
+    expect(stripVTControlCharacters(lines.at(-1) ?? '').trimEnd()).toBe(
+      '  Third paragraph. replacement',
+    );
+    const replacementRow = anchoredMemoState(view).anchoredAssistantMemo?.rows[0];
+    expect(replacementRow).toEqual(originalRow);
+    expect(replacementRow).not.toBe(originalRow);
+  });
+
+  it('retains exactly 1,024 eligible assistant rows and renders additional rows normally', () => {
+    const rowLimit = 1_024;
+    const interior = Array.from({ length: rowLimit }, (_, index) => `row ${index + 1}`);
+    const markdown = vi.spyOn(Markdown.prototype, 'render');
+    markdown.mockReturnValue(['first', ...interior, 'last']);
+    const assistant = createTranscriptCell({
+      id: 'stream',
+      kind: 'assistant',
+      status: 'running',
+      content: 'text',
+      createdAtMs: 1,
+    });
+    const store = new TranscriptStore([assistant]);
+    const view = new TranscriptView(store);
+    try {
+      renderAgainstUncachedAssistant(view, assistant, 30);
+      const memo = anchoredMemoState(view).anchoredAssistantMemo;
+      const lastMemoRow = memo?.rows.at(-1);
+      expect(memo?.rows).toHaveLength(rowLimit);
+      expect(lastMemoRow?.input).toBe('row 1024');
+
+      const updated = store.upsert({ id: assistant.id, content: 'text grows' });
+      markdown.mockReturnValue(['first', ...interior, 'row 1025', 'last']);
+      const lines = renderAgainstUncachedAssistant(view, updated, 30);
+      const grownMemo = anchoredMemoState(view).anchoredAssistantMemo;
+      expect(grownMemo?.rows).toHaveLength(rowLimit);
+      expect(grownMemo?.rows.at(-1)).toBe(lastMemoRow);
+      expect(lines.at(-2)).toBe('  row 1025');
+    } finally {
+      markdown.mockRestore();
+      view.dispose();
+    }
+  });
+
+  it('caps anchored assistant inputs and outputs at a combined 512 Ki UTF-16 code units', () => {
+    const unitLimit = 512 * 1_024;
+    const emoji = '🙂';
+    // Clipping retains the visible prefix and the terminal style reset.
+    const longOutput = '  aa\x1b[0m';
+    const largeInput = 'a'.repeat(
+      unitLimit - (emoji.length + `  ${emoji}`.length + longOutput.length),
+    );
+    const markdown = vi.spyOn(Markdown.prototype, 'render');
+    markdown.mockReturnValue(['first', emoji, largeInput, 'last']);
+    const assistant = createTranscriptCell({
+      id: 'stream',
+      kind: 'assistant',
+      status: 'running',
+      content: 'text',
+      createdAtMs: 1,
+    });
+    const store = new TranscriptStore([assistant]);
+    const view = new TranscriptView(store);
+    try {
+      renderAgainstUncachedAssistant(view, assistant, 4);
+      const fullRows = anchoredMemoState(view).anchoredAssistantMemo?.rows;
+      expect(fullRows).toHaveLength(2);
+      expect(fullRows?.reduce((units, row) => units + row.input.length + row.output.length, 0)).toBe(
+        unitLimit,
+      );
+      expect(fullRows?.at(-1)?.output).toBe(longOutput);
+
+      const updated = store.upsert({ id: assistant.id, content: 'text grows' });
+      markdown.mockReturnValue(['first', emoji, `b${largeInput}`, 'last']);
+      const lines = renderAgainstUncachedAssistant(view, updated, 4);
+      const boundedMemo = anchoredMemoState(view).anchoredAssistantMemo;
+      expect(boundedMemo?.rows).toEqual([{ input: emoji, output: `  ${emoji}` }]);
+      expect(lines.at(-2)).toBe('  ba\x1b[0m');
+    } finally {
+      markdown.mockRestore();
+      view.dispose();
     }
   });
 
