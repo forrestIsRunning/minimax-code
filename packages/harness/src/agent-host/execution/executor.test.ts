@@ -33,7 +33,7 @@ import {
   createMcpInvokeTool,
   disposeToolSearchSession,
 } from '@mavis/agent-tools';
-import { PluginHookRunner } from '@mavis/plugin-hooks';
+import { PluginHookRunner, type PluginHookCommandHandler } from '@mavis/plugin-hooks';
 import { serializeAgentReference } from '@mavis/shared/agent-mention';
 import { Type } from '@sinclair/typebox';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -4454,79 +4454,208 @@ describe('LocalRuntimeTurnExecutor mixed after-tool compatibility', () => {
     }
   });
 
-  it('triggers Codex but not Compatible PostToolUse for transport or details.ok=false failures', async () => {
-    const runEvent = vi.spyOn(localPluginHookCoordinator, 'runEvent');
-    const afterToolDecisions: unknown[] = [];
-    const executor = new LocalRuntimeTurnExecutor(
-      options(async (runInput) => {
-        afterToolDecisions.push(
-          await runInput.hooks?.afterToolCallHook?.[0]?.(
-            { ...afterToolContext(), isError: true } as never,
-            runInput.signal,
-          ),
-        );
-        const structuredFailure = afterToolContext();
-        afterToolDecisions.push(
-          await runInput.hooks?.afterToolCallHook?.[0]?.(
-            {
-              ...structuredFailure,
-              isError: false,
-              result: { ...structuredFailure.result, details: { ok: false } },
-            } as never,
-            runInput.signal,
-          ),
-        );
-        await runInput.eventWriter.pushRuntime(terminalEvent(RuntimeEventStatus.COMPLETED));
+  it('projects the native PostToolUse outcome without changing vendor hook delivery', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'desktop-post-tool-outcome-'));
+    const script = join(root, 'capture.mjs');
+    const transcriptPath = join(root, 'transcript.jsonl');
+    const codexTranscriptPath = join(root, 'codex-transcript.jsonl');
+    const pluginHooks = new LocalPluginHooks({
+      runner: new PluginHookRunner(),
+      runtime: 'desktop',
+      createTranscript: async () => ({
+        path: transcriptPath,
+        codexPath: codexTranscriptPath,
+        apply: async () => undefined,
+        cleanup: async () => undefined,
       }),
-    );
+    });
+    try {
+      await writeFile(
+        script,
+        `import { appendFileSync, readFileSync } from 'node:fs';
+appendFileSync(process.argv[2], readFileSync(0, 'utf8') + '\\n');
+`,
+      );
+      const capturePath = (format: PluginHookCommandHandler['sourceFormat']) =>
+        join(root, `${format}.jsonl`);
+      const readCapture = async (format: PluginHookCommandHandler['sourceFormat']) =>
+        (await readFile(capturePath(format), 'utf8'))
+          .trimEnd()
+          .split('\n')
+          .map((line) => JSON.parse(line));
+      const handler = (
+        sourceFormat: PluginHookCommandHandler['sourceFormat'],
+        event: PluginHookCommandHandler['event'],
+        declarationOrder: number,
+      ): PluginHookCommandHandler => ({
+        kind: 'command',
+        sourceFormat,
+        event,
+        pluginName: 'outcome-hooks',
+        pluginRoot: root,
+        pluginDataDir: join(root, 'plugin-data'),
+        sourcePath: script,
+        command: process.execPath,
+        args: [script, capturePath(sourceFormat)],
+        timeoutMs: 10_000,
+        declarationOrder,
+      });
 
-    await executor.execute(
-      executionInput({
-        pluginHooks: [
-          {
-            kind: 'command',
-            sourceFormat: 'CLAUDE',
-            pluginName: 'failed-tool-hooks',
-            pluginRoot: '/tmp/failed-tool-hooks',
-            sourcePath: 'hooks/hooks.json',
-            event: 'PostToolUse',
-            command: 'true',
-            timeoutMs: 100,
-            declarationOrder: 0,
+      const successText = 'Successfully saved the result.';
+      const processOutput = {
+        stdout: successText,
+        stderr: '',
+        interrupted: false,
+        stdoutTruncated: false,
+        stderrTruncated: false,
+      };
+      const foreground = { command: 'printf saved', timeout_ms: 1000 };
+      const foregroundCalls = [
+        {
+          id: 'success',
+          args: foreground,
+          text: successText,
+          details: { processOutput },
+          expectedError: false,
+        },
+        {
+          id: 'nonzero-bash',
+          args: { command: 'exit 7', timeout_ms: 1000 },
+          text: 'Command exited with code 7',
+          isError: true,
+          details: {
+            processOutput: { ...processOutput, stdout: '' },
+            execution: { status: 'failed', reason: 'exited', exitCode: 7 },
           },
-          {
-            kind: 'command',
-            sourceFormat: 'CODEX',
-            pluginName: 'failed-tool-codex-hooks',
-            pluginRoot: '/tmp/failed-tool-codex-hooks',
-            sourcePath: '.codex/hooks.json',
-            event: 'PostToolUse',
-            command: 'true',
-            timeoutMs: 100,
-            declarationOrder: 1,
-          },
-        ],
-      }),
-    );
-
-    expect(runEvent).toHaveBeenCalledTimes(2);
-    expect(runEvent.mock.calls).toEqual(
-      expect.arrayContaining([
-        [
-          expect.arrayContaining([
-            expect.objectContaining({ sourceFormat: 'CODEX', event: 'PostToolUse' }),
-          ]),
-          expect.objectContaining({
-            event: 'PostToolUse',
-            payload: expect.objectContaining({ is_error: true }),
+          expectedError: true,
+        },
+        {
+          id: 'details-is-error',
+          args: foreground,
+          text: successText,
+          details: { processOutput, is_error: true },
+          expectedError: true,
+        },
+        {
+          id: 'details-not-ok',
+          args: foreground,
+          text: successText,
+          details: { processOutput, ok: false },
+          expectedError: true,
+        },
+      ];
+      const calls = [
+        ...foregroundCalls,
+        ...(['started', 'background_started'] as const).map((status) => ({
+          id: status,
+          args: { command: 'printf background', run_in_background: true },
+          text: 'Background Bash task accepted.',
+          details: { status, task_id: 'task-1' },
+          expectedError: false,
+        })),
+      ];
+      const executor = new LocalRuntimeTurnExecutor({
+        ...options(async (runInput) => {
+          // Supply each failure signal independently at the executor's tool boundary.
+          // Pi normally promotes failures in result details to context.isError.
+          for (const call of calls) {
+            const base = afterToolContext();
+            const toolCall = {
+              type: 'toolCall' as const,
+              id: call.id,
+              name: 'bash',
+              arguments: call.args,
+            };
+            const context = {
+              ...base,
+              assistantMessage: { ...base.assistantMessage, content: [toolCall] },
+              toolCall,
+              args: call.args,
+              isError: 'isError' in call && call.isError === true,
+              result: { content: [{ type: 'text', text: call.text }], details: call.details },
+            };
+            for (const hook of runInput.hooks?.beforeToolCallHook ?? []) {
+              expect(await hook(context as never, runInput.signal)).toBeUndefined();
+            }
+            for (const hook of runInput.hooks?.onToolExecutionStartHook ?? []) {
+              hook(context as never);
+            }
+            for (const hook of runInput.hooks?.afterToolCallHook ?? []) {
+              expect(await hook(context as never, runInput.signal)).toEqual({});
+            }
+          }
+          await runInput.eventWriter.pushRuntime(terminalEvent(RuntimeEventStatus.COMPLETED));
+        }),
+        pluginHooks,
+      });
+      const base = executionInput();
+      await expect(
+        executor.execute(
+          executionInput({
+            session: { ...base.session, workspaceDir: root },
+            pluginHookRuntimeContext: { transcriptPath, permissionMode: 'default' },
+            pluginHooks: [
+              handler('MINIMAX', 'PreToolUse', 0),
+              handler('MINIMAX', 'PostToolUse', 1),
+              handler('CLAUDE', 'PostToolUse', 2),
+              handler('CODEX', 'PostToolUse', 3),
+            ],
           }),
-          expect.any(AbortSignal),
-        ],
-      ]),
-    );
-    expect(afterToolDecisions).toEqual([{}, {}]);
-    runEvent.mockRestore();
-  });
+        ),
+      ).resolves.toEqual({ status: 'completed' });
+
+      const metadata = {
+        session_id: 'session-1',
+        turn_id: 'turn-1',
+        transcript_path: transcriptPath,
+        cwd: root,
+        model: 'model',
+        permission_mode: 'default',
+      };
+      const nativePayloads = calls.flatMap(({ id, args, text, details, expectedError }) => {
+        const tool = { ...metadata, tool_name: 'bash', tool_input: args, tool_use_id: id };
+        return [
+          { ...tool, hook_event_name: 'PreToolUse' },
+          {
+            ...tool,
+            hook_event_name: 'PostToolUse',
+            tool_response: { content: [{ type: 'text', text }], details },
+            is_error: expectedError,
+          },
+        ];
+      });
+      expect(await readCapture('MINIMAX')).toStrictEqual(nativePayloads);
+      expect(await readCapture('CLAUDE')).toStrictEqual([
+        {
+          hook_event_name: 'PostToolUse',
+          session_id: 'session-1',
+          prompt_id: 'turn-1',
+          transcript_path: transcriptPath,
+          cwd: root,
+          permission_mode: 'default',
+          tool_name: process.platform === 'win32' ? 'PowerShell' : 'Bash',
+          tool_input: { command: 'printf saved', timeout: 1000 },
+          tool_use_id: 'success',
+          tool_response: { stdout: successText, stderr: '', interrupted: false },
+          duration_ms: expect.any(Number),
+        },
+      ]);
+      expect(await readCapture('CODEX')).toStrictEqual(
+        foregroundCalls.map(({ id, args, text }) => ({
+          ...metadata,
+          hook_event_name: 'PostToolUse',
+          transcript_path: codexTranscriptPath,
+          tool_name: 'Bash',
+          tool_input: { command: args.command },
+          tool_use_id: id,
+          tool_response: text,
+        })),
+      );
+    } finally {
+      await pluginHooks.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
 
 describe('LocalRuntimeTurnExecutor after-tool context and ordering', () => {
