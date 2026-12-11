@@ -1916,6 +1916,7 @@ function adaptVendorInput(
               'tool_input',
               'tool_response',
               'tool_use_id',
+              ...(sourceFormat === 'MINIMAX' ? ['is_error'] : []),
               ...(sourceFormat === 'CLAUDE' ? ['duration_ms'] : []),
             ]
           : [...subagentFields, 'tool_name', 'tool_input', 'tool_use_id'];

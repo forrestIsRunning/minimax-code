@@ -69,6 +69,12 @@ The Claude-compatible adapter discards `systemMessage` for PreCompact,
 PostCompact and SessionEnd; the Codex adapter discards it for SessionEnd. These
 format-specific limits are unchanged. Only synchronous command Hooks are covered.
 
+## Native MiniMax PostToolUse stdin
+
+The JSON sent to a native MiniMax `PostToolUse` command on stdin includes the
+boolean `is_error`. It is `false` when the tool succeeds and `true` when the
+tool fails, even if the response text looks successful.
+
 ## Manual check from a source build
 
 Build with `pnpm build` in the repository. To select a test workspace, change the
