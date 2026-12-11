@@ -26,6 +26,7 @@ from .errors import (
     MCodeError,
     MCodeNotFoundError,
     MCodeProtocolError,
+    MCodeRunError,
     ThreadBusyError,
     error_for_exit,
     error_for_result,
@@ -43,8 +44,10 @@ CLI_STARTUP_SLACK_S = 30.0
 CANCEL_GRACE_S = CLI_SHUTDOWN_BUDGET_S
 #: Extra time after ``timeout_ms`` before the SDK force-kills a CLI that did not stop itself.
 BACKSTOP_EXTRA_S = CLI_SHUTDOWN_BUDGET_S + CLI_STARTUP_SLACK_S
-#: After ``exec.completed``, how long a lingering CLI may take to exit before SIGKILL.
+#: After stdout ends or ``exec.completed`` arrives, how long to allow the CLI to exit.
 TERMINATE_GRACE_S = 5.0
+_KILL_REAP_S = 5.0
+_ITERATOR_CLOSE_S = 2.0
 #: After the CLI exits, how long to keep reading stdout. A grandchild process that inherited the
 #: pipe can keep it open indefinitely.
 EXIT_DRAIN_S = 2.0
@@ -71,6 +74,12 @@ class ThreadHost:
 _BACKGROUND_CLOSES: set[asyncio.Task[None]] = set()
 
 
+def _forget_close(task: asyncio.Task[None]) -> None:
+    _BACKGROUND_CLOSES.discard(task)
+    if not task.cancelled():
+        task.exception()
+
+
 class _TurnIterator:
     """What ``async for`` iterates. Python never calls ``aclose()`` on an iterator left by
     ``break`` or by an exception in the loop body (PEP 525), so the Turn is closed in the
@@ -79,6 +88,7 @@ class _TurnIterator:
     def __init__(self, turn: StreamedTurn) -> None:
         self._turn = turn
         self._done = False
+        self._reading = False
 
     def __aiter__(self) -> _TurnIterator:
         return self
@@ -86,12 +96,16 @@ class _TurnIterator:
     async def __anext__(self) -> ThreadEvent:
         if self._done:
             raise StopAsyncIteration
+        if self._reading:
+            raise RuntimeError("Another read is already pending on this StreamedTurn.")
+        self._reading = True
         try:
             return await self._turn.events.__anext__()
         except BaseException:
-            # End of stream or a failure: the event generator has already cleaned up.
             self._done = True
             raise
+        finally:
+            self._reading = False
 
     def __del__(self) -> None:
         if not self._done:
@@ -101,9 +115,25 @@ class _TurnIterator:
                 self._turn._close_in_background()
 
 
+class _TurnEvents:
+    """The direct iterator view shares the turn's read and close coordination."""
+
+    def __init__(self, turn: StreamedTurn) -> None:
+        self._turn = turn
+
+    def __aiter__(self) -> _TurnEvents:
+        return self
+
+    async def __anext__(self) -> ThreadEvent:
+        return await self._turn._read()
+
+    async def aclose(self) -> None:
+        await self._turn.aclose()
+
+
 class StreamedTurn:
     """Events of one running Turn. Iterate with ``async for``; leaving the loop early (``break``,
-    an exception, or task cancellation) cancels the Turn and stops the CLI (SIGINT, then SIGKILL
+    an exception, or task cancellation) cancels the Turn and stops the CLI (SIGTERM, then SIGKILL
     after a grace period). The next Turn on the same Thread waits for that shutdown to finish."""
 
     def __init__(
@@ -111,23 +141,52 @@ class StreamedTurn:
         events: AsyncIterator[ThreadEvent],
         cancel: Callable[[], None],
         finalize: Callable[[], Awaitable[None]],
+        *,
+        on_event: Callable[[ThreadEvent], None] | None = None,
     ) -> None:
-        self.events = events
+        self.events = _TurnEvents(self)
+        self._events = events
         self._cancel = cancel
         self._finalize = finalize
+        self._on_event = on_event
         self._loop = asyncio.get_running_loop()
+        # Open before a close task exists, closing while it runs, closed once it settles.
         self._closing: asyncio.Task[None] | None = None
+        self._pending_read: asyncio.Future[ThreadEvent] | None = None
 
     def __aiter__(self) -> AsyncIterator[ThreadEvent]:
         return _TurnIterator(self)
 
+    async def _read(self) -> ThreadEvent:
+        if self._closing is not None:
+            raise StopAsyncIteration
+        if self._pending_read is not None:
+            raise RuntimeError("Another read is already pending on this StreamedTurn.")
+        read = asyncio.ensure_future(self._events.__anext__())
+        self._pending_read = read
+        try:
+            # A cancelled caller raises here, while a read cancelled by close just becomes done.
+            await asyncio.wait({read})
+            if self._closing is not None:
+                raise StopAsyncIteration
+            event = read.result()
+            # Publish the event and its Session ID together while this Turn is still open.
+            if self._on_event is not None:
+                self._on_event(event)
+            return event
+        except BaseException:
+            await self.aclose()
+            raise
+        finally:
+            self._pending_read = None
+
     def _start_close(self) -> asyncio.Task[None]:
         """Starts closing the Turn once; every caller shares the same task. Must run on the loop."""
         if self._closing is None:
-            task = self._loop.create_task(self._close())
+            task = self._loop.create_task(self._close(self._pending_read))
             self._closing = task
             _BACKGROUND_CLOSES.add(task)
-            task.add_done_callback(_BACKGROUND_CLOSES.discard)
+            task.add_done_callback(_forget_close)
         return self._closing
 
     def _close_in_background(self) -> None:
@@ -148,23 +207,37 @@ class StreamedTurn:
 
     async def _wait_closing(self) -> None:
         """Waits for a close that is already in progress, if any."""
-        if self._closing is not None:
+        if self._closing is not None and not self._closing.done():
             await asyncio.shield(self._closing)
 
     def cancel(self) -> None:
-        """Asks the CLI to stop (SIGINT). The stream then ends with the CLI's final events."""
+        """Asks the CLI to stop (SIGTERM). The stream then ends with the CLI's final events."""
         self._cancel()
 
     async def aclose(self) -> None:
         """Stops the Turn if it is still running and releases the Thread."""
         await asyncio.shield(self._start_close())
 
-    async def _close(self) -> None:
-        aclose = getattr(self.events, "aclose", None)
+    async def _close(self, pending_read: asyncio.Future[ThreadEvent] | None) -> None:
+        shutdown = asyncio.ensure_future(self._finalize())
+        teardown = self._loop.create_task(self._close_events(pending_read))
+        # A reader can delay cancellation. Keep supervising teardown after the close deadline.
+        _BACKGROUND_CLOSES.add(teardown)
+        teardown.add_done_callback(_forget_close)
+        try:
+            done, _ = await asyncio.wait({teardown}, timeout=_ITERATOR_CLOSE_S)
+            if done:
+                teardown.result()
+        finally:
+            await shutdown
+
+    async def _close_events(self, pending_read: asyncio.Future[ThreadEvent] | None) -> None:
+        if pending_read is not None:
+            pending_read.cancel()
+            await asyncio.gather(pending_read, return_exceptions=True)
+        aclose = getattr(self._events, "aclose", None)
         if aclose is not None:
             await aclose()
-        # Covers a stream that was never iterated, whose generator body never ran.
-        await self._finalize()
 
     async def __aenter__(self) -> StreamedTurn:
         return self
@@ -184,21 +257,35 @@ class _Exec:
     def __init__(self, proc: asyncio.subprocess.Process) -> None:
         self.proc = proc
         self.stderr_tail = ""
-        self._stderr_task = asyncio.ensure_future(self._drain_stderr())
-        self._exit_task = asyncio.ensure_future(self._watch_exit())
+        self._loop = asyncio.get_running_loop()
         self._drain_deadline: float | None = None
-        self._interrupted = False
+        self._reap_deadline: float | None = None
+        self._cancel_kill: asyncio.TimerHandle | None = None
         #: Set when the ``timeout_ms`` backstop had to kill the CLI.
         self.backstop_fired = False
+        self._stderr_task = self._loop.create_task(self._drain_stderr())
+        self._exit_task = self._loop.create_task(self._watch_exit())
 
     async def _watch_exit(self) -> None:
         # ``Process.wait()`` resolves only after every pipe is closed, so a grandchild that
         # inherited stdout or stderr would hold it. ``returncode`` is set once the CLI is reaped.
-        while self.proc.returncode is None:
-            await asyncio.sleep(_EXIT_POLL_S)
+        try:
+            while self.proc.returncode is None:
+                if self._reap_deadline is not None and self._loop.time() >= self._reap_deadline:
+                    raise asyncio.TimeoutError
+                await asyncio.sleep(_EXIT_POLL_S)
+            self._note_exit()
+        finally:
+            # A descendant can also inherit stdin and leave the prompt write blocked in drain().
+            stdin = self.proc.stdin
+            if stdin is not None and stdin.transport.get_write_buffer_size():
+                stdin.transport.abort()
+            if self._cancel_kill is not None:
+                self._cancel_kill.cancel()
 
-    async def wait_exited(self) -> None:
-        await asyncio.shield(self._exit_task)
+    def _note_exit(self) -> None:
+        if self._drain_deadline is None and self.proc.returncode is not None:
+            self._drain_deadline = self._loop.time() + EXIT_DRAIN_S
 
     async def _drain_stderr(self) -> None:
         assert self.proc.stderr is not None
@@ -206,66 +293,119 @@ class _Exec:
             text = self.stderr_tail + chunk.decode("utf-8", "replace")
             self.stderr_tail = text[-STDERR_TAIL_BYTES:]
 
+    async def finish_stderr(self) -> None:
+        """Collects the remaining diagnostics within the post-exit pipe deadline."""
+        self._note_exit()
+        remaining = EXIT_DRAIN_S
+        if self._drain_deadline is not None:
+            remaining = max(0.0, self._drain_deadline - self._loop.time())
+        # Closing can cancel an event read while shutdown is collecting the same stderr tail.
+        done, _ = await asyncio.wait({self._stderr_task}, timeout=remaining)
+        if done and not self._stderr_task.cancelled():
+            self._stderr_task.result()
+
     def kill_for_timeout(self) -> None:
         """The ``timeout_ms`` backstop: the CLI did not stop on its own, so kill it."""
-        if self.proc.returncode is None:
+        if self._kill():
             self.backstop_fired = True
-            with contextlib.suppress(ProcessLookupError):
-                self.proc.kill()
+
+    def _kill(self) -> bool:
+        if self.proc.returncode is not None or self._reap_deadline is not None:
+            return False
+        self._reap_deadline = self._loop.time() + _KILL_REAP_S
+        with contextlib.suppress(ProcessLookupError):
+            self.proc.kill()
+        return True
 
     async def read_line(self) -> bytes:
         """Next stdout line, ``b""`` at the end. Once the CLI has exited, the rest of its output is
         read for at most ``EXIT_DRAIN_S``: a grandchild holding the pipe must not stall the Turn."""
         assert self.proc.stdout is not None
-        loop = asyncio.get_running_loop()
-        read = asyncio.ensure_future(self.proc.stdout.readline())
+        self._note_exit()
+        if self._drain_deadline is not None and self._loop.time() >= self._drain_deadline:
+            return b""
+        read = self._loop.create_task(self.proc.stdout.readline())
         try:
             if self._drain_deadline is None:
                 await asyncio.wait({read, self._exit_task}, return_when=asyncio.FIRST_COMPLETED)
-                if read.done():
+                self._note_exit()
+                if self._drain_deadline is None:
+                    if self._exit_task.done():
+                        self._exit_task.result()
                     return read.result()
-                self._drain_deadline = loop.time() + EXIT_DRAIN_S
-            remaining = max(0.0, self._drain_deadline - loop.time())
+            remaining = self._drain_deadline - self._loop.time()
+            if remaining <= 0:
+                return b""
             done, _ = await asyncio.wait({read}, timeout=remaining)
-            return read.result() if done else b""
+            return read.result() if done and self._loop.time() < self._drain_deadline else b""
         finally:
             if not read.done():
                 read.cancel()
+                await asyncio.gather(read, return_exceptions=True)
+            elif not read.cancelled():
+                read.exception()
 
-    def interrupt(self) -> None:
+    def interrupt(self, grace: float | None = None) -> None:
         """Asks the CLI to cancel. SIGTERM is the CLI's cancel signal, like SIGINT, but has its own
         one-shot handler: after a terminal Ctrl+C already delivered SIGINT to the CLI's process
         group, a second SIGINT would hit the default action and skip the graceful shutdown. On
         Windows this is a hard kill."""
-        if self.proc.returncode is not None or self._interrupted:
+        if self.proc.returncode is not None or self._cancel_kill is not None:
             return
-        self._interrupted = True
         with contextlib.suppress(ProcessLookupError):
             if sys.platform == "win32":
                 self.proc.terminate()
             else:
                 self.proc.send_signal(signal.SIGTERM)
+        self._cancel_kill = self._loop.call_later(
+            CANCEL_GRACE_S if grace is None else grace, self._kill
+        )
 
-    async def wait_exit(self, grace: float) -> None:
-        """Waits up to ``grace`` seconds for the CLI to exit, then kills it."""
-        try:
-            await asyncio.wait_for(asyncio.shield(self._exit_task), timeout=grace)
-        except asyncio.TimeoutError:
-            with contextlib.suppress(ProcessLookupError):
-                self.proc.kill()
-            await asyncio.shield(self._exit_task)
+    async def wait_exit(self, grace: float) -> bool:
+        """Waits for the CLI to exit. Returns whether this wait had to kill it."""
+        if self.proc.returncode is not None:
+            return False
+        forced = False
+        if self._reap_deadline is None:
+            done, _ = await asyncio.wait({self._exit_task}, timeout=grace)
+            if done:
+                self._exit_task.result()
+                return False
+            if self.proc.returncode is not None:
+                return False
+            forced = self._kill()
+        assert self._reap_deadline is not None
+        remaining = max(0.0, self._reap_deadline - self._loop.time())
+        done, _ = await asyncio.wait({self._exit_task}, timeout=remaining)
+        # The process watcher can still be between polls when the OS reports the exit.
+        if self.proc.returncode is not None:
+            return forced
+        if not done:
+            raise asyncio.TimeoutError
+        self._exit_task.result()
+        return forced
+
+    @property
+    def interrupted(self) -> bool:
+        return self._cancel_kill is not None
 
     async def shutdown(self, grace: float | None = None) -> None:
         """Interrupts a live CLI, then kills it after ``grace`` seconds (``CANCEL_GRACE_S``)."""
-        if self.proc.returncode is None:
-            self.interrupt()
-            await self.wait_exit(CANCEL_GRACE_S if grace is None else grace)
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.shield(self._stderr_task), timeout=EXIT_DRAIN_S)
-        # Close the pipes now, while the loop is alive; asyncio has no public API for this.
-        transport = getattr(self.proc, "_transport", None)
-        if transport is not None:
-            transport.close()
+        try:
+            if self.proc.returncode is None:
+                self.interrupt(grace)
+                await self.wait_exit(CANCEL_GRACE_S if grace is None else grace)
+            await self.finish_stderr()
+        finally:
+            # Close the pipes now, while the loop is alive; asyncio has no public API for this.
+            transport = getattr(self.proc, "_transport", None)
+            if transport is not None:
+                transport.close()
+            if self._cancel_kill is not None:
+                self._cancel_kill.cancel()
+            for task in (self._exit_task, self._stderr_task):
+                task.cancel()
+            await asyncio.gather(self._exit_task, self._stderr_task, return_exceptions=True)
 
 
 class Thread:
@@ -378,21 +518,20 @@ class Thread:
             self._release(temp_dir)
             raise
         child = _Exec(proc)
-        released = False
-
-        def release() -> None:
-            nonlocal released
-            if not released:
-                released = True
-                self._release(temp_dir)
-
-        events = self._events(child, input, options, state, release)
 
         async def finalize() -> None:
-            await _quiet_shutdown(child)
-            release()
+            try:
+                with contextlib.suppress(Exception):
+                    await child.shutdown()
+            finally:
+                self._release(temp_dir)
 
-        streamed = StreamedTurn(events, child.interrupt, finalize)
+        def remember_session(event: ThreadEvent) -> None:
+            if self._session_id is None:
+                self._session_id = event["sessionId"]
+
+        events = self._events(child, input, options, state)
+        streamed = StreamedTurn(events, child.interrupt, finalize, on_event=remember_session)
         self._current = streamed
         return streamed
 
@@ -402,7 +541,6 @@ class Thread:
         prompt: str,
         options: RunOptions,
         state: dict[str, Any],
-        release: Callable[[], None],
     ) -> AsyncIterator[ThreadEvent]:
         items = ItemAccumulator()
         state["items"] = items
@@ -433,8 +571,6 @@ class Thread:
                     raise
                 if event is None:
                     continue
-                if self._session_id is None:
-                    self._session_id = event["sessionId"]
                 if event["type"] == "exec.completed":
                     completed = True
                 if items.apply(event):
@@ -442,14 +578,19 @@ class Thread:
                 if completed:
                     # exec.completed is terminal; anything the CLI prints afterwards is ignored.
                     break
-            if completed:
-                # A CLI that lingers after exec.completed is force-stopped.
-                await child.wait_exit(TERMINATE_GRACE_S)
-            else:
-                await child.wait_exited()
-            await child.shutdown()
+            forced = await child.wait_exit(TERMINATE_GRACE_S)
+            await child.finish_stderr()
             state["exit_code"] = child.proc.returncode
             state["stderr"] = child.stderr_tail
+            if forced and not completed and not child.interrupted:
+                raise MCodeRunError(
+                    "mcode stdout closed before exec.completed and the process did not exit.",
+                    status="failed",
+                    exit_code=child.proc.returncode,
+                    stderr=child.stderr_tail,
+                    session_id=self._session_id,
+                    items=items.items(),
+                )
             if not completed:
                 raise error_for_exit(
                     exit_code=child.proc.returncode,
@@ -458,23 +599,24 @@ class Thread:
                     session_id=self._session_id,
                     timed_out=child.backstop_fired,
                 )
-        except BaseException:
-            await _quiet_shutdown(child)
-            raise
+        except asyncio.TimeoutError as error:
+            raise MCodeRunError(
+                "mcode did not exit after being killed.",
+                status="failed",
+                exit_code=child.proc.returncode,
+                stderr=child.stderr_tail,
+                session_id=self._session_id,
+                items=items.items(),
+            ) from error
         finally:
             if backstop is not None:
                 backstop.cancel()
-            release()
 
     def _release(self, temp_dir: str | None) -> None:
+        self._current = None
         self._busy = False
         if temp_dir:
             shutil.rmtree(temp_dir, ignore_errors=True)
-
-
-async def _quiet_shutdown(child: _Exec) -> None:
-    with contextlib.suppress(Exception):
-        await asyncio.shield(child.shutdown())
 
 
 __all__ = ["StreamedTurn", "Thread", "ThreadHost"]

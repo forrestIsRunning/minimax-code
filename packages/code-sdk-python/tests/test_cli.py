@@ -1,13 +1,19 @@
-"""Windows launcher resolution. Runs on every platform with synthetic launchers."""
+"""CLI resolution and version checks with synthetic launchers and local Python children."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import os
+import signal
+import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from minimax_code import MCodeNotFoundError
-from minimax_code._cli import resolve_cli
+from minimax_code import MCode, MCodeNotFoundError, MCodeOptions, _cli
+from minimax_code._cli import ResolvedCli, resolve_cli
 
 NPM_SHIM = """@ECHO off
 GOTO start
@@ -113,3 +119,147 @@ def test_windows_environment_names_are_case_insensitive(tmp_path: Path) -> None:
 def test_posix_launchers_run_directly(tmp_path: Path) -> None:
     launcher = touch(tmp_path / "mcode.cmd", NPM_SHIM)
     assert resolve_cli(str(launcher), {}, platform="linux").command(["x"]) == [str(launcher), "x"]
+
+
+@pytest.mark.parametrize(
+    "interruption",
+    [
+        "timeout",
+        "spawn",
+        "io",
+        pytest.param(
+            "ignore-term-with-descendant",
+            marks=pytest.mark.skipif(os.name != "posix", reason="uses fork and SIGTERM"),
+        ),
+    ],
+)
+async def test_interrupted_version_probe_reaps_child_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interruption: str
+) -> None:
+    script = touch(
+        tmp_path / "probe.js",
+        """\
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+if os.environ["PROBE_MODE"] == "ignore-term-with-descendant":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if os.fork() == 0:
+        # Hold both output pipes open until the test finishes checking the parent's exit.
+        deadline = time.monotonic() + 15
+        while not Path(__file__).with_suffix(".release").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        os._exit(0)
+print("ready", flush=True)
+time.sleep(15)
+""",
+    )
+    cli = ResolvedCli(str(script), node=sys.executable)
+    monkeypatch.setattr("minimax_code.client.resolve_cli", lambda *args: cli)
+    client = MCode(MCodeOptions(env={**os.environ, "PROBE_MODE": interruption}))
+    spawn_entered, release_spawn, reading = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    children: list[asyncio.subprocess.Process] = []
+    create = asyncio.create_subprocess_exec
+    communicate = asyncio.subprocess.Process.communicate
+
+    async def spawn(*args: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        proc = await create(*args, **kwargs)
+        children.append(proc)
+        if len(children) == 1:
+            assert proc.stdout is not None
+            ready = await asyncio.wait_for(proc.stdout.readline(), 5)
+            assert ready.rstrip(b"\r\n") == b"ready"
+            spawn_entered.set()
+            if interruption == "spawn":
+                await release_spawn.wait()
+        return proc
+
+    async def start_read(
+        proc: asyncio.subprocess.Process, input: bytes | None = None
+    ) -> tuple[bytes, bytes]:
+        reading.set()
+        return await communicate(proc, input)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(asyncio.subprocess.Process, "communicate", start_read)
+    monkeypatch.setattr(_cli, "_VERSION_SPAWN_HANDOFF_S", 0.05)
+    monkeypatch.setattr(_cli, "_VERSION_TERMINATE_GRACE_S", 0.1)
+    release_wait = asyncio.Event()
+    if interruption == "timeout":
+        monkeypatch.setattr(_cli, "_VERSION_TIMEOUT_S", 0.05)
+        monkeypatch.setattr(_cli, "_VERSION_KILL_REAP_S", 0.1)
+        wait = asyncio.subprocess.Process.wait
+
+        async def delayed_wait(proc: asyncio.subprocess.Process) -> int:
+            if proc is children[0]:
+                await release_wait.wait()  # Simulate a delayed exit notification during cleanup.
+            return await wait(proc)
+
+        monkeypatch.setattr(asyncio.subprocess.Process, "wait", delayed_wait)
+    probe = asyncio.create_task(client._prepare_cli())
+    try:
+        barrier = spawn_entered if interruption == "spawn" else reading
+        await asyncio.wait_for(barrier.wait(), 5)
+        if interruption != "timeout":
+            probe.cancel()
+            if interruption == "spawn":
+                # Deliver cancellation while the spawn is still handing off the live child.
+                await asyncio.sleep(0)
+                probe.cancel()
+        done, _ = await asyncio.wait({probe}, timeout=3)
+        assert probe in done
+        if interruption == "timeout":
+            with pytest.raises(MCodeNotFoundError, match="--version") as caught:
+                await probe
+            assert isinstance(caught.value.__cause__, asyncio.TimeoutError)
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await probe
+        if interruption == "spawn":
+            # Cancellation must reach the caller while the handoff is still blocked.
+            assert children[0].returncode is None
+            release_spawn.set()
+            await asyncio.wait_for(children[0].wait(), 5)
+        assert children[0].returncode is not None
+        if sys.platform != "win32" and interruption == "ignore-term-with-descendant":
+            assert children[0].returncode == -signal.SIGKILL
+            assert children[0].stdout is not None and children[0].stdout.at_eof()
+            assert children[0].stderr is not None and children[0].stderr.at_eof()
+    finally:
+        release_spawn.set()
+        release_wait.set()
+        script.with_suffix(".release").touch()
+        if children and children[0].returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                children[0].kill()
+            await asyncio.wait_for(children[0].wait(), 5)
+        if not probe.done():
+            probe.cancel()
+        await asyncio.gather(probe, return_exceptions=True)
+
+    touch(script, 'print("0.7.5")')
+    monkeypatch.setattr(_cli, "_VERSION_TIMEOUT_S", 30)
+    assert await client._prepare_cli() is cli
+    assert await client._prepare_cli() is cli
+    assert len(children) == 2
+
+
+async def test_probe_cancellation_at_io_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = touch(tmp_path / "probe.js", 'print("0.7.5")')
+    communicate = asyncio.subprocess.Process.communicate
+
+    async def cancel_on_completion(proc: asyncio.subprocess.Process) -> tuple[bytes, bytes]:
+        result = await communicate(proc)
+        probe.cancel()
+        return result
+
+    monkeypatch.setattr(asyncio.subprocess.Process, "communicate", cancel_on_completion)
+    cli = ResolvedCli(str(script), node=sys.executable)
+    probe = asyncio.create_task(_cli.check_cli_version(cli, os.environ))
+    with pytest.raises(asyncio.CancelledError):
+        await probe

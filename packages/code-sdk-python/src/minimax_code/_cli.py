@@ -6,6 +6,7 @@ shell, so Windows ``.cmd`` launchers are followed to the JS entry and Node runti
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import re
 import shutil
@@ -31,6 +32,11 @@ _SHELL_SHIM_ENTRY = re.compile(r'"\$basedir[\\/]([^"$]+\.(?:c|m)?js)"')
 #: The pinned runtime of an installer release launcher: ``"<node>" "%~dp0<entry>" %*``.
 _CMD_RUNTIME = re.compile(r'^"([^"%]+)"[ \t]+"%~dp0', re.MULTILINE)
 _SHIM_HEAD_BYTES = 4096
+_VERSION_TIMEOUT_S = 30.0
+_VERSION_SPAWN_HANDOFF_S = 1.0
+_VERSION_TERMINATE_GRACE_S = 1.0
+_VERSION_KILL_REAP_S = 1.0
+_BACKGROUND_VERSION_CLEANUPS: set[asyncio.Task[None]] = set()
 
 
 @dataclass(frozen=True)
@@ -170,22 +176,109 @@ def parse_version(text: str) -> tuple[int, int, int] | None:
     return (major, minor, patch)
 
 
-async def check_cli_version(cli: ResolvedCli, env: Mapping[str, str]) -> str:
+async def _reap_version_probe(spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await spawn
+    except (Exception, asyncio.CancelledError):
+        return  # The spawn failed before there was a child to stop.
+    if proc.returncode is None:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+    # A descendant can keep stdout/stderr open after the probe exits. Disconnect our ends so
+    # Process.wait() only needs to wait for the child. asyncio exposes no public pipe close.
+    transport = getattr(proc, "_transport", None)
+    if transport is not None:
+        for fd in (1, 2):
+            pipe = transport.get_pipe_transport(fd)
+            if pipe is not None:
+                pipe.close()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=_VERSION_TERMINATE_GRACE_S)
+    except asyncio.TimeoutError:
+        if proc.returncode is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
+        # If the OS still hasn't reported the exit, asyncio's child watcher retains the reap.
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=_VERSION_KILL_REAP_S)
+
+
+def _finish_version_cleanup(cleanup: asyncio.Task[None]) -> None:
+    _BACKGROUND_VERSION_CLEANUPS.discard(cleanup)
+    if cleanup.cancelled():
+        return
+    error = cleanup.exception()
+    if error is not None:
+        cleanup.get_loop().call_exception_handler(
+            {
+                "message": "Failed to clean up the mcode version probe",
+                "exception": error,
+                "task": cleanup,
+            }
+        )
+
+
+async def _stop_version_probe(spawn: asyncio.Task[asyncio.subprocess.Process]) -> None:
+    done, _ = await asyncio.wait({spawn}, timeout=_VERSION_SPAWN_HANDOFF_S)
+    if done:
+        await _reap_version_probe(spawn)
+        return
+    # The caller can leave while the spawn still owns the child. Retain cleanup until it reaps it.
+    cleanup = asyncio.create_task(_reap_version_probe(spawn))
+    _BACKGROUND_VERSION_CLEANUPS.add(cleanup)
+    cleanup.add_done_callback(_finish_version_cleanup)
+
+
+async def _run_version_probe(
+    cli: ResolvedCli, env: Mapping[str, str]
+) -> tuple[int | None, bytes, bytes]:
+    spawn = asyncio.create_task(
+        asyncio.create_subprocess_exec(
             *cli.command(["--version"]),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=dict(env),
         )
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=30)
+    )
+    reading: asyncio.Task[tuple[bytes, bytes]] | None = None
+    try:
+        proc = await asyncio.shield(spawn)
+        reading = asyncio.create_task(proc.communicate())
+        # wait_for() on Python 3.10 can lose caller cancellation if I/O just completed.
+        done, _ = await asyncio.wait({reading}, timeout=_VERSION_TIMEOUT_S)
+        if not done:
+            raise asyncio.TimeoutError
+        out, err = reading.result()
+        return proc.returncode, out, err
+    except BaseException:
+        if reading is not None:
+            reading.cancel()
+        # Keep ownership if cancellation interrupts spawn handoff or arrives again during cleanup.
+        cleanup = asyncio.create_task(_stop_version_probe(spawn))
+        cleanup.add_done_callback(_finish_version_cleanup)
+        cancelled = None
+        while not cleanup.done():
+            try:
+                await asyncio.wait({cleanup})
+            except asyncio.CancelledError as error:
+                cancelled = error
+        if reading is not None:
+            await asyncio.gather(reading, return_exceptions=True)
+        if cancelled is not None:
+            raise cancelled from None
+        raise
+
+
+async def check_cli_version(cli: ResolvedCli, env: Mapping[str, str]) -> str:
+    try:
+        returncode, out, err = await _run_version_probe(cli, env)
     except (OSError, asyncio.TimeoutError) as error:
         raise MCodeNotFoundError(f"Could not run `{cli.path} --version`: {error}") from error
-    if proc.returncode != 0:
+    if returncode != 0:
         raise MCodeVersionError(
-            f"`mcode --version` failed ({proc.returncode}); cannot verify CLI compatibility.",
-            exit_code=proc.returncode,
+            f"`mcode --version` failed ({returncode}); cannot verify CLI compatibility.",
+            exit_code=returncode,
             stderr=err.decode("utf-8", "replace"),
         )
     text = out.decode("utf-8", "replace")
