@@ -21,6 +21,7 @@ export class TranscriptStore implements TranscriptProjectionSource, TranscriptAc
   private readonly indexById = new Map<string, number>();
   private readonly turnStarts: number[] = [];
   private readonly pendingTextDeltas = new Map<string, string>();
+  private pendingSteerCountValue = 0;
   private revisionValue = 0;
   private readonly cellRevisions = new Map<string, number>();
 
@@ -37,6 +38,10 @@ export class TranscriptStore implements TranscriptProjectionSource, TranscriptAc
 
   get length(): number {
     return this.orderedIds.length;
+  }
+
+  get pendingSteerCount(): number {
+    return this.pendingSteerCountValue;
   }
 
   get revision(): number {
@@ -139,6 +144,8 @@ export class TranscriptStore implements TranscriptProjectionSource, TranscriptAc
       if (!previous || turnKey(previous) !== turnKey(next)) this.turnStarts.push(index);
     }
     this.cells.set(next.id, next);
+    if (current && isPendingSteer(current)) this.pendingSteerCountValue -= 1;
+    if (isPendingSteer(next)) this.pendingSteerCountValue += 1;
     if (current && turnKey(current) !== turnKey(next)) this.rebuildIndexes();
     this.revisionValue += 1;
     this.cellRevisions.set(next.id, this.revisionValue);
@@ -146,7 +153,10 @@ export class TranscriptStore implements TranscriptProjectionSource, TranscriptAc
   }
 
   remove(id: string): boolean {
-    if (!this.cells.delete(id)) return false;
+    const current = this.cells.get(id);
+    if (!current) return false;
+    this.cells.delete(id);
+    if (isPendingSteer(current)) this.pendingSteerCountValue -= 1;
     this.cellRevisions.delete(id);
     const index = this.orderedIds.indexOf(id);
     if (index >= 0) this.orderedIds.splice(index, 1);
@@ -217,6 +227,7 @@ export class TranscriptStore implements TranscriptProjectionSource, TranscriptAc
     const hadCells = this.orderedIds.length > 0;
     this.orderedIds.length = 0;
     this.cells.clear();
+    this.pendingSteerCountValue = 0;
     this.cellRevisions.clear();
     this.indexById.clear();
     this.turnStarts.length = 0;
@@ -365,6 +376,14 @@ export class TranscriptStore implements TranscriptProjectionSource, TranscriptAc
       previousTurn = turn;
     });
   }
+}
+
+export function isPendingSteer(cell: TranscriptCell): boolean {
+  return (
+    cell.kind === 'user' &&
+    cell.userPresentation === 'pending-steer' &&
+    (cell.status === 'pending' || cell.status === 'running')
+  );
 }
 
 function findDurableCell(
