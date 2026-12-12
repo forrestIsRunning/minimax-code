@@ -1,11 +1,20 @@
-import { describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
-import type { AgentHostTurnOutcome } from '../agent-host/contracts.js';
+import { describeEvalTurnAbort, type AgentHostTurnOutcome } from '@mavis/harness';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+
+import type { AssignmentOptions } from '../../assignment/contracts.js';
+import { AssignmentService } from '../../assignment/orchestration/assignment.service.js';
+import type { V1ConversationCompatibilityOptions } from '../../v1-conversation-compat/contracts.js';
+import { V1ConversationCompatibilityService } from '../../v1-conversation-compat/v1-conversation-compat.js';
 import type { TurnSubmissionPreparation } from '../contracts.js';
 import { createSessionOperationGate } from '../lifecycle/session-operation-gate.js';
 import { digestTurnInput } from './turn-input-identity.js';
 import type { TurnRepository } from '../persistence/contracts.js';
 import type { ExecutionCoordinator, TurnController } from './contracts.js';
+import { createTurnController } from './turn-controller/turn.controller.js';
 import {
   createTurnExecutionService,
   type TurnExecutionServiceOptions,
@@ -399,7 +408,171 @@ describe('user stop of a Turn owned by another Runtime', () => {
   });
 });
 
-function harness() {
+describe('assignment turn interrupts', () => {
+  const sessionId = 'worker';
+  const callerSessionId = 'coordinator';
+  const interrupt = { sessionId, reason: 'user_stop', turnId: 'T1' };
+
+  async function assignmentHarness() {
+    const directory = await mkdtemp(join(tmpdir(), 'assignment-stop-'));
+    onTestFinished(() => rm(directory, { recursive: true, force: true }));
+    const controller = createTurnController({ renew: async () => true, abortTimeoutMs: 25 });
+    const worker = controller.register({
+      sessionId,
+      turnId: 'T1',
+      leaseId: 'lease-1',
+      acceptedSequence: 1,
+      acceptedAtMs: 1,
+      busyReason: 'turn',
+      foreground: true,
+    });
+    const release = () => controller.complete(worker);
+    onTestFinished(release);
+    const { service, cascadeBegin, coordinator } = harness(controller);
+    const submit = vi.fn<V1ConversationCompatibilityOptions['submission']['submit']>(
+      async ({ sessionId, message, source }) => {
+        const result = await service.submit({
+          sessionId,
+          requestedTurnId: 'T2',
+          input: { text: message.content },
+          genuineUserQueryText: message.content,
+          provenance: { source, routingFingerprint: 'test' },
+        });
+        return result.accepted ? { ...result, mode: 'started' } : result;
+      },
+    );
+    onTestFinished(() => {
+      for (const [{ turn }] of coordinator.startTurn.mock.calls) controller.complete(turn);
+    });
+    const sessions = {
+      get: async (id: string) =>
+        id === callerSessionId
+          ? { sessionId: id, agentName: 'bunny' }
+          : { sessionId: id, agentName: 'worker', status: 'started', workspaceDir: directory },
+    };
+    const conversation = new V1ConversationCompatibilityService({
+      turns: service,
+      sessions: {
+        repository: sessions,
+        queue: { list: async () => [] },
+        messages: { repository: { listTurn: async () => [] } },
+      },
+      submission: { submit },
+    } as unknown as V1ConversationCompatibilityOptions);
+    const interruptTurn = vi.spyOn(conversation.ingress, 'interruptTurn');
+    const assignment = { assignerSessionId: callerSessionId, assignerAgentName: 'bunny' };
+    const close = vi.fn(async (_id: string, completion: unknown) => ({
+      ...assignment,
+      completion,
+    }));
+    const assignments = new AssignmentService({
+      conversation,
+      sessions,
+      tasks: {
+        get: async (id: string) => (id === sessionId ? assignment : undefined),
+        list: async () => [],
+        close,
+        openInSpace: async () => undefined,
+      },
+      records: { createSession: async (input: unknown) => input },
+      agents: { taskAgent: async () => 'worker', displayName: async () => 'Bunny' },
+      worklines: {
+        sessionSpace: () => 'space',
+        list: async () => [{ id: 'space', name: 'Space' }],
+        directory: () => directory,
+      },
+      facts: {
+        status: async () => ({ state: controller.activeTurnId(sessionId) ? 'running' : 'stopped' }),
+      },
+      assets: async () => [],
+      nowMs: Date.now,
+    } as unknown as AssignmentOptions);
+    const takeover = () =>
+      assignments.create({
+        callerSessionId,
+        takesOver: sessionId,
+        title: 'Successor',
+        content: 'Continue',
+        userWords: 'Finish',
+      });
+    return {
+      controller,
+      worker,
+      release,
+      cascadeBegin,
+      interruptTurn,
+      assignments,
+      takeover,
+      close,
+      submit,
+    };
+  }
+
+  it('leaves the active worker and its cascade alone for a stale target', async () => {
+    const { interruptTurn, worker, cascadeBegin, controller } = await assignmentHarness();
+    await expect(interruptTurn({ ...interrupt, turnId: 'T0' })).resolves.toEqual({
+      status: 'turn-mismatch',
+    });
+    expect(worker.signal.aborted).toBe(false);
+    expect(controller.activeTurnId(sessionId)).toBe('T1');
+    expect(cascadeBegin).not.toHaveBeenCalled();
+  });
+
+  it('stops the worker, closes the original and admits its successor in order', async () => {
+    const fixture = await assignmentHarness();
+    const { worker, controller, interruptTurn, close } = fixture;
+    worker.signal.addEventListener('abort', fixture.release, { once: true });
+    await fixture.assignments.stop({ callerSessionId, sessionId });
+    expect(fixture.cascadeBegin).toHaveBeenCalledWith(sessionId);
+    expect(describeEvalTurnAbort(worker)).toEqual({
+      abortSource: 'user_stop',
+      abortInitiator: 'assignment_stop',
+    });
+    expect(interruptTurn).toHaveResolvedWith({ status: 'aborted', turnId: 'T1' });
+    expect(controller.activeTurnId(sessionId)).toBeUndefined();
+    expect(close).not.toHaveBeenCalled();
+
+    const successor = await fixture.takeover();
+    expect(interruptTurn).toHaveResolvedWith({ status: 'not-running' });
+    expect(close).toHaveBeenCalledWith(
+      sessionId,
+      expect.objectContaining({ state: 'taken_over', successorSessionId: successor.sessionId }),
+    );
+    expect(close).toHaveBeenCalledBefore(fixture.submit);
+    expect(controller.activeTurnId(successor.sessionId)).toBe('T2');
+  });
+
+  it('reports an already closing turn as aborted once released', async () => {
+    const { controller, worker, interruptTurn, release } = await assignmentHarness();
+    controller.scope(worker).tryBeginClose();
+    const stopped = interruptTurn(interrupt);
+    release();
+    await expect(stopped).resolves.toEqual({ status: 'aborted', turnId: 'T1' });
+    expect(worker.signal.aborted).toBe(false);
+  });
+
+  it.each(['takeover', 'cancel'])(
+    'blocks %s while the signalled worker still owns T1',
+    async (action) => {
+      const { assignments, takeover, interruptTurn, worker, controller, close, submit } =
+        await assignmentHarness();
+      const result =
+        action === 'takeover'
+          ? takeover()
+          : assignments.setCompletion({ sessionId, state: 'cancelled', by: 'user' });
+      await expect.soft(result).rejects.toMatchObject({
+        code: action === 'takeover' ? 'ASSIGNMENT_TAKEOVER_PENDING' : 'ASSIGNMENT_CANCEL_PENDING',
+      });
+      expect(worker.signal.aborted).toBe(true);
+      expect(controller.activeTurnId(sessionId)).toBe('T1');
+      expect.soft(interruptTurn).toHaveResolvedWith({ status: 'abort-timeout', turnId: 'T1' });
+      expect.soft(close).not.toHaveBeenCalled();
+      expect.soft(submit).not.toHaveBeenCalled();
+    },
+  );
+});
+
+function harness(realController?: TurnController) {
   const commit = vi.fn(async () => undefined);
   const rollback = vi.fn(async () => undefined);
   const compensate = vi.fn(async () => undefined);
@@ -443,6 +616,8 @@ function harness() {
       terminalFacts: [],
     })),
     findActiveTurn: vi.fn<TurnRepository['findActiveTurn']>(async () => undefined),
+    findPreviousTurnStartedAt: vi.fn<TurnRepository['findPreviousTurnStartedAt']>(),
+    findLatestExecutionTurn: vi.fn<TurnRepository['findLatestExecutionTurn']>(),
     findLatestTurnActivity: vi.fn<TurnRepository['findLatestTurnActivity']>(async () => undefined),
     preparePluginHookSessionOwnership: vi.fn<TurnRepository['preparePluginHookSessionOwnership']>(
       async () => undefined,
@@ -474,6 +649,7 @@ function harness() {
       status: 'not-started',
     })),
     isSessionDeleting: vi.fn<TurnRepository['isSessionDeleting']>(async () => false),
+    abandonSessionDeletion: vi.fn<TurnRepository['abandonSessionDeletion']>(),
     deleteSessionData: vi.fn<TurnRepository['deleteSessionData']>(async () => undefined),
     completeSessionDeletion: vi.fn<TurnRepository['completeSessionDeletion']>(
       async () => undefined,
@@ -537,7 +713,7 @@ function harness() {
   }));
   const options = {
     repository,
-    controller: controller as unknown as TurnController,
+    controller: realController ?? (controller as unknown as TurnController),
     coordinator,
     operations,
     onInterruptSendReleased,

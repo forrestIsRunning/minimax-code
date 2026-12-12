@@ -148,7 +148,14 @@ export class V1ConversationCompatibilityService implements RuntimeConversation {
       await this.wake(sessionId, itemId);
       return toQueuedItem(updated);
     },
-    interruptTurn: async () => ({ status: 'not-running' as const }),
+    interruptTurn: async (input) => {
+      const result = await this.options.turns.abort(input);
+      if (!('turnId' in result)) return { status: result.status };
+      return {
+        status: result.status === 'released' ? 'aborted' : result.status,
+        turnId: result.turnId,
+      };
+    },
     promoteQueuedSource: async (sessionId, itemId, source) => {
       if (source === 'miniapp') return 'not_editable';
       const updated = await this.options.sessions.queue.promote(sessionId, itemId, source);
