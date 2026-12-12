@@ -1,9 +1,13 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
-import { describe, expect, it, vi } from 'vitest';
+import { fauxAssistantMessage, getModel } from '@earendil-works/pi-ai';
+import { getLocalSessionTodos, LocalTodoWriteTool } from '@mavis/agent-tools/desktop';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { createSideChatModeMessage } from '../../../test/helpers/sidechat-mode.js';
+import { createTodoCadenceReminderHook } from '../../agent-host/runner/reminder/todo-cadence-reminder.js';
 import type { CheckpointAttemptMetadata } from '../host-contracts.js';
-import { readCompactionCompatibility } from '../compat.js';
+import { readCompactionCompatibility, TODO_REMINDER_INTERVAL } from '../compat.js';
+import { ContextUsageAnchorState } from '../execution/usage-anchor.js';
 import {
   CheckpointCandidateMediaRejectedError,
   CheckpointCandidateTooLargeError,
@@ -1484,6 +1488,75 @@ describe('compactContext local selection failure', () => {
     expect(generate).not.toHaveBeenCalled();
     expect(attempts).toEqual([]);
     expect(h0).toEqual(before);
+  });
+});
+
+describe('Todo state after a failed tool result', () => {
+  const compile = { todos: [{ content: 'compile', status: 'pending', priority: 'high' }] };
+  const clear = { status: 'completed', input: { todos: [] } };
+  const set = { status: 'completed', input: compile };
+
+  it.each([
+    { name: 'completed clear', children: [clear], cleared: true },
+    { name: 'set then clear', children: [set, clear], cleared: true },
+    { name: 'child error', children: [{ ...clear, is_error: true }], cleared: false },
+    { name: 'unknown outcome', children: [{ ...clear, outcome_unknown: true }], cleared: false },
+    { name: 'failed child', children: [{ ...clear, status: 'failed' }], cleared: false },
+    { name: 'malformed child', children: [{ ...clear, child_tool_call_id: '' }], cleared: false },
+    { name: 'failed direct write', children: undefined, cleared: false },
+  ])('checkpoints the last successful write: $name', async ({ children, cleared }) => {
+    const ctx = { sessionId: 'compact-todos', turnId: 'turn' };
+    const tool = new LocalTodoWriteTool();
+    onTestFinished(async () => {
+      await tool.execute(ctx, clear.input);
+    });
+    const initial = await tool.execute(ctx, compile);
+    expect(getLocalSessionTodos(ctx.sessionId)).toEqual(compile.todos);
+    if (children && cleared) {
+      for (const child of children) await tool.execute(ctx, child.input);
+    }
+    const todos = getLocalSessionTodos(ctx.sessionId);
+    expect(todos).toEqual(cleared ? [] : compile.todos);
+
+    const name = children ? 'run_code' : 'todowrite';
+    const child_calls = children?.map((child, index) => ({
+      child_tool_call_id: `child-${index}`,
+      parent_tool_call_id: 'attempt',
+      tool_name: 'todowrite',
+      ...child,
+    }));
+    const history = [
+      assistantToolNamed('initial', 'todowrite', 1),
+      Object.assign(toolResultNamed('initial', 'todowrite', 2), { details: initial.details }),
+      assistantToolNamed('attempt', name, 3),
+      Object.assign(toolResultNamed('attempt', name, 4), {
+        isError: true,
+        details: child_calls
+          ? { ptc: { version: 1, child_calls, retained_facts: [] } }
+          : clear.input,
+      }),
+    ];
+    const { replacementMessages } = await compactContext(policyInput(history));
+    expect(readCompactionCompatibility(replacementMessages[0])?.todoState).toEqual(todos);
+
+    const messages = [
+      ...replacementMessages,
+      ...Array.from({ length: TODO_REMINDER_INTERVAL }, () => fauxAssistantMessage('work')),
+    ];
+    const hook = createTodoCadenceReminderHook(new ContextUsageAnchorState(), () => true);
+    const reminder = await hook({
+      ...ctx,
+      phase: 'iteration',
+      messages,
+      canonicalMessages: messages,
+      model: getModel('openai', 'gpt-4o'),
+      thinkingLevel: 'off',
+    });
+    if (cleared) {
+      expect(reminder).toBeUndefined();
+    } else {
+      expect(reminder).toMatchObject({ message: { content: expect.stringContaining('compile') } });
+    }
   });
 });
 
