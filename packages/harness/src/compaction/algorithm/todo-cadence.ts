@@ -94,11 +94,12 @@ function readSuccessfulTodo(
   message: AgentMessage,
   toolNames: ReadonlyMap<string, string>,
 ): readonly CompactionTodoItem[] | undefined {
-  if (message.role !== 'toolResult' || message.isError) return undefined;
+  if (message.role !== 'toolResult') return undefined;
   const toolName = message.toolName?.toLowerCase() ?? toolNames.get(message.toolCallId);
   // PTC keeps TodoWrite inside run_code, so its snapshot only exists as a
   // successful child call of the host-written envelope on that result.
   if (toolName === 'run_code') return readRunCodeTodo(message);
+  if (message.isError) return undefined;
   if (toolName !== 'todowrite') return undefined;
   const details = Reflect.get(message, 'details');
   if (
