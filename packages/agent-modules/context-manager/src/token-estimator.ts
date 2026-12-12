@@ -156,22 +156,45 @@ function maxRunLength(pieceClass: number): number {
  * whitespace, letters, numbers and everything else. Text without an oversized
  * run comes back as one segment, so its count is unchanged.
  *
- * Returns `undefined` for the legacy byte-bound case: a run of letters and
- * numbers longer than {@link MAX_EXACT_TOKENIZER_CHARS} code points.
+ * Charge oversized alphanumeric runs by byte length, keeping the surrounding
+ * segments for exact counting.
  */
-function splitIntoBoundedRuns(text: string): string[] | undefined {
+function splitIntoBoundedRuns(text: string): { segments: string[]; byteTokens: number } {
   const segments: string[] = [];
+  let byteTokens = 0;
   let segmentStart = 0;
   let offset = 0;
+  let alphanumericRunStart = 0;
   let alphanumericRunLength = 0;
+  let oversized = false;
   let pieceClass = 0;
   let runLength = 0;
+
+  function finishOversizedRun(): void {
+    // A preceding combining mark can cause a letter-piece cut inside this run.
+    // Undo that cut so even the start of the run stays out of the tokenizer.
+    if (segmentStart > alphanumericRunStart) segmentStart -= segments.pop()!.length;
+    if (segmentStart < alphanumericRunStart) {
+      segments.push(text.slice(segmentStart, alphanumericRunStart));
+    }
+    byteTokens += estimateTextTokensUpperBound(text.slice(alphanumericRunStart, offset));
+    segmentStart = offset;
+    oversized = false;
+    pieceClass = 0;
+  }
+
   for (const character of text) {
     const charClass = classifyCharacter(character);
     if (charClass === CHAR_CLASS_LETTER || charClass === CHAR_CLASS_NUMBER) {
+      if (alphanumericRunLength === 0) alphanumericRunStart = offset;
       alphanumericRunLength += 1;
-      if (alphanumericRunLength > MAX_EXACT_TOKENIZER_CHARS) return undefined;
+      if (alphanumericRunLength > MAX_EXACT_TOKENIZER_CHARS) {
+        oversized = true;
+        offset += character.length;
+        continue;
+      }
     } else {
+      if (oversized) finishOversizedRun();
       alphanumericRunLength = 0;
     }
     const nextPieceClass = pieceClassOf(charClass, pieceClass);
@@ -184,8 +207,9 @@ function splitIntoBoundedRuns(text: string): string[] | undefined {
     }
     offset += character.length;
   }
-  segments.push(text.slice(segmentStart));
-  return segments;
+  if (oversized) finishOversizedRun();
+  if (segmentStart < text.length) segments.push(text.slice(segmentStart));
+  return { segments, byteTokens };
 }
 
 function estimateTextTokensUpperBound(text: string): number {
@@ -345,16 +369,13 @@ export class BpeTokenEstimator implements TokenEstimator {
       this.textTokens.set(key, cached);
       return { tokens: cached, reusable: true };
     }
-    let tokens: number | undefined;
+    let tokens: number;
     try {
-      tokens = this.countBoundedExactTokens(text);
+      tokens = this.countBoundedTokens(text);
     } catch {
       return { tokens: estimateTextTokensUpperBound(text), reusable: false };
     }
-    if (tokens === undefined) {
-      // An oversized letter run deterministically takes the byte bound.
-      tokens = estimateTextTokensUpperBound(text);
-    } else if (!Number.isFinite(tokens) || tokens < 0) {
+    if (!Number.isFinite(tokens) || tokens < 0) {
       return { tokens: estimateTextTokensUpperBound(text), reusable: false };
     }
     this.rememberText(key, tokens);
@@ -386,15 +407,13 @@ export class BpeTokenEstimator implements TokenEstimator {
     return count.tokens;
   }
 
-  /** `undefined` selects the UTF-8 byte upper bound. */
-  private countBoundedExactTokens(text: string): number | undefined {
+  private countBoundedTokens(text: string): number {
     if (text.length <= MAX_EXACT_SYMBOL_RUN_CHARS) return this.countExactTokens(text);
-    const segments = splitIntoBoundedRuns(text);
-    if (!segments) return undefined;
-    let tokens = 0;
+    const { segments, byteTokens } = splitIntoBoundedRuns(text);
+    let tokens = byteTokens;
     for (const segment of segments) {
       const segmentTokens = this.countExactTokens(segment);
-      if (!Number.isFinite(segmentTokens) || segmentTokens < 0) return undefined;
+      if (!Number.isFinite(segmentTokens) || segmentTokens < 0) return segmentTokens;
       tokens += segmentTokens;
     }
     return tokens;

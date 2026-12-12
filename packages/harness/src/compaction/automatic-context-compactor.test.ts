@@ -1515,7 +1515,7 @@ describe('AutomaticContextCompactor provider-anchored trigger source', () => {
     return { role: 'user', content: [{ type: 'text', text }], timestamp };
   }
 
-  function anchoredAssistant(totalTokens: number): AgentMessage {
+  function anchoredAssistant(totalTokens: number): AssistantMessage {
     return {
       role: 'assistant',
       content: [{ type: 'text', text: 'answer' }],
@@ -1534,6 +1534,20 @@ describe('AutomaticContextCompactor provider-anchored trigger source', () => {
       stopReason: 'stop',
       timestamp: 2,
     };
+  }
+
+  function boundState(anchored: AssistantMessage): ContextUsageAnchorState {
+    const state = new ContextUsageAnchorState();
+    state.bind({
+      scope: 'session-anchored',
+      provider: model.provider,
+      api: model.api,
+      model: model.id,
+      systemPrompt,
+      tools,
+    });
+    state.recordBound('session-anchored', [anchored]);
+    return state;
   }
 
   it('follows provider usage instead of an inflated local estimate', () => {
@@ -1568,18 +1582,58 @@ describe('AutomaticContextCompactor provider-anchored trigger source', () => {
 
     // With provider usage recorded for the same request binding, the trigger
     // follows the measured value and leaves the history alone.
-    const state = new ContextUsageAnchorState();
-    state.bind({
-      scope: 'session-anchored',
-      provider: model.provider,
-      api: model.api,
-      model: model.id,
+    expect(automaticCompactor(boundState(anchored)).probeBeforeLlm(input).shouldStart).toBe(false);
+  });
+
+  it('keeps a source file with an oversized base64 run without checkpointing', async () => {
+    const body = 'export const value = getRecord(id);\n'.repeat(1_600);
+    const blob = Buffer.from(
+      Array.from({ length: 3_075 }, (_, i) => 65 + ((i * 17) % 26)),
+    ).toString('base64');
+    const text = body + blob;
+    expect(Buffer.byteLength(text)).toBe(61_700);
+
+    const anchored: AssistantMessage = {
+      ...anchoredAssistant(1_026),
+      content: [{ type: 'toolCall', id: 'call', name: 'read', arguments: { path: 'file' } }],
+      stopReason: 'toolUse',
+    };
+    const debug = vi.fn();
+    const streamFn = vi.fn(() => completedStream(summaryMessage(model)));
+    const compactor = automaticCompactor(boundState(anchored), undefined, { debug });
+    const result = await compactor.compactBeforeLlm({
+      sessionId: 'session-anchored',
+      phase: 'initial',
+      messages: [
+        user('Read the file', 1),
+        anchored,
+        {
+          role: 'toolResult',
+          toolCallId: 'call',
+          toolName: 'read',
+          content: [{ type: 'text', text }],
+          isError: false,
+          timestamp: 3,
+        },
+      ],
+      model: { ...model, contextWindow: 65_536, maxTokens: 32_768 },
+      thinkingLevel: 'off',
       systemPrompt,
       tools,
+      streamFn,
     });
-    state.recordBound('session-anchored', [anchored]);
 
-    expect(automaticCompactor(state).probeBeforeLlm(input).shouldStart).toBe(false);
+    // 1,016 measured prompt + 14 tool call and message overhead + 12,800 source + 4,100 blob.
+    expect.soft(debug).toHaveBeenCalledWith(
+      expect.objectContaining({
+        token_source: 'provider_anchor',
+        anchored_prompt_tokens: 1_016,
+        input_tokens: 17_930,
+      }),
+      expect.any(String),
+    );
+    expect.soft(streamFn).not.toHaveBeenCalled();
+    expect(result.status).toBe('unchanged');
   });
 });
 

@@ -4,6 +4,7 @@ import type {
 } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { PiBeforeLlmCallHookInput } from "@mavis/agent-core/pi-turn-runner";
+import { countTokens } from "gpt-tokenizer/encoding/o200k_base";
 import { describe, expect, it, vi } from "vitest";
 import { ContextManager } from "../src/manager.js";
 import { BpeTokenEstimator } from "../src/token-estimator.js";
@@ -71,6 +72,70 @@ function history(): AgentMessage[] {
     assistant(),
   ];
 }
+
+describe("bounded token estimation", () => {
+  it.each([4095, 4096, 4097])("bounds runs at %i code points", (length) => {
+    const run = "𐐀7" + "a".repeat(length - 2);
+    const text = `const id = '${run}';`;
+    const expected =
+      length <= 4096
+        ? countTokens(text)
+        : countTokens("const id = '") +
+          Buffer.byteLength(run) +
+          countTokens("';");
+    expect(estimator.estimateTextTokens(text)).toBe(expected);
+  });
+
+  it("charges only oversized runs by UTF-8 bytes wherever they occur", () => {
+    const source = "\nexport const value = getRecord(id);\n".repeat(120);
+    const base64 = Buffer.from("abc".repeat(1025)).toString("base64");
+    const hex = "deadbeef01".repeat(410);
+    const unicode = "界𐐀".repeat(2050);
+    const spanCost = (span: string) =>
+      span === source ? countTokens(span) : Buffer.byteLength(span);
+    for (const spans of [
+      [base64, source],
+      [source, hex],
+      [source, unicode, source],
+      [source, base64, source, hex, source, unicode],
+    ]) {
+      const expected = spans.reduce((sum, span) => sum + spanCost(span), 0);
+      expect(estimator.estimateTextTokens(spans.join(""))).toBe(expected);
+    }
+  });
+
+  it("keeps oversized runs out of BPE and bounds adjacent symbols and spaces", () => {
+    const encode = vi.fn((_text: string) => [1]);
+    const counter = new BpeTokenEstimator(encode);
+    const run = "x".repeat(4097);
+    const symbols = "⭐".repeat(256);
+    const spaces = " ".repeat(256);
+    const prefix = "a\u0301"; // Combining mark extends the letter piece before the run.
+    const text = `${prefix}${run}${symbols}⭐${spaces} ${run}!`;
+    counter.estimateTextTokens(text);
+    expect(encode.mock.calls.flat()).toEqual([
+      prefix,
+      symbols,
+      "⭐" + spaces,
+      " ",
+      "!",
+    ]);
+  });
+
+  it("retries a failed span and caches the successful mixed count", () => {
+    const encode = vi
+      .fn(() => [1])
+      .mockImplementationOnce(() => {
+        throw new Error("transient");
+      });
+    const counter = new BpeTokenEstimator(encode);
+    const text = "prefix: " + "x".repeat(4097);
+    expect(counter.estimateTextTokens(text)).toBe(Buffer.byteLength(text));
+    expect(counter.estimateTextTokens(text)).toBe(4098);
+    expect(counter.estimateTextTokens(text)).toBe(4098);
+    expect(encode).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe("compaction usage provenance", () => {
   it("locally counts a restored legacy summary and retained pre-compaction reply", () => {
