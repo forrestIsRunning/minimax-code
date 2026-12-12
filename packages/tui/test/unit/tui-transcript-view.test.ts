@@ -2,9 +2,11 @@ import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { visibleWidth } from '../../src/tui/rendering/text.js';
 import { getCapabilities, setCapabilities } from '../../src/tui/engine/public.js';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { TranscriptView, resolveTuiDecisionColor } from '../../src/tui/transcript/view.js';
 import { createTranscriptCell } from '../../src/tui/transcript/model.js';
+import { TranscriptVisibilityProjection } from '../../src/tui/transcript/presentation/visibility.js';
+import { TranscriptProjectionWindow } from '../../src/tui/transcript/projection-window.js';
 import { TranscriptStore } from '../../src/tui/transcript/store.js';
 import { sanitizeTerminalText } from '../../src/tui/rendering/terminal-text.js';
 import {
@@ -921,6 +923,98 @@ describe('TranscriptView', () => {
     expect(rendered).toContain('Inspecting the renderer');
     expect(performance.unitCacheHits).toBe(1);
     expect(performance.unitCacheMisses).toBe(1);
+  });
+
+  it('skips historical payload serialization when only the streaming tail changes', () => {
+    const payload = 'history '.repeat(500);
+    const history = Array.from({ length: 140 }, (_, index) =>
+      createTranscriptCell({
+        id: `history-${index}`,
+        turnId: `turn-${Math.floor(index / 10)}`,
+        kind: 'thinking',
+        status: 'succeeded',
+        content: payload,
+        createdAtMs: index,
+      }),
+    );
+    const store = new TranscriptStore([
+      ...history,
+      createTranscriptCell({
+        id: 'tail',
+        kind: 'thinking',
+        status: 'running',
+        content: 'Inspecting',
+        createdAtMs: 140,
+      }),
+    ]);
+    const options = { appendOnly: () => true };
+    const view = new TranscriptView(new TranscriptVisibilityProjection(store), options);
+    view.render(80);
+    store.queueTextDelta('tail', ' the renderer');
+    store.flushTextDeltas(141);
+
+    // Signatures are computed before the unit cache is consulted.
+    const stringify = vi.spyOn(JSON, 'stringify');
+    let lines: string[];
+    try {
+      lines = view.render(80);
+      const fullSignatures = stringify.mock.calls.filter(
+        ([value]) => Array.isArray(value) && value.includes(payload),
+      );
+      expect(fullSignatures.length).toBe(0);
+    } finally {
+      stringify.mockRestore();
+    }
+    expect(view.getPerformanceSnapshot()).toMatchObject({
+      projectedCells: history.length + 1,
+      unitCacheHits: history.length,
+      unitCacheMisses: 1,
+    });
+    expect(lines).toEqual(new TranscriptView(() => store.snapshot(), options).render(80));
+  });
+
+  it('matches fresh frames when hiding and restoring the latest turn for editing', () => {
+    const store = new TranscriptStore([
+      createTranscriptCell({
+        id: 'before',
+        kind: 'assistant',
+        status: 'succeeded',
+        content: 'Earlier',
+        createdAtMs: 1,
+      }),
+      createTranscriptCell({
+        id: 'prompt',
+        kind: 'user',
+        status: 'succeeded',
+        content: 'Edit me',
+        createdAtMs: 2,
+        sourceMessageId: 'message',
+      }),
+      createTranscriptCell({
+        id: 'reply',
+        kind: 'assistant',
+        status: 'succeeded',
+        content: 'Original',
+        createdAtMs: 3,
+      }),
+    ]);
+    const visibility = new TranscriptVisibilityProjection(store);
+    const options = { appendOnly: () => true };
+    const view = new TranscriptView(visibility, options);
+    const expectFrame = (length: number) => {
+      const fresh = new TranscriptView(() => store.snapshot().slice(0, length), options);
+      expect(view.render(80)).toEqual(fresh.render(80));
+      expect(view.getStableRowCount()).toBe(fresh.getStableRowCount());
+      expect(view.takeDiscardedRows()).toBe(fresh.takeDiscardedRows());
+    };
+
+    expectFrame(store.length);
+    visibility.hideFromSourceMessage('message');
+    expectFrame(1);
+    store.upsert({ id: 'reply', content: 'Updated while hidden' });
+    expectFrame(1);
+    visibility.hideFromSourceMessage(undefined);
+    expectFrame(store.length);
   });
 
   it('uses the generic fallback for tools without a built-in definition', () => {
@@ -2568,6 +2662,26 @@ describe('TranscriptView PTC programs', () => {
     store.upsert({ id: 'tool:turn-1:child-1', status: 'succeeded' });
 
     expect(plain(view)).toContain('✓ Read src/file-1.ts');
+  });
+
+  it('rerenders folded PTC metadata without borrowing the stored program revision', () => {
+    const store = new TranscriptStore([
+      program('succeeded'),
+      ...Array.from({ length: 8 }, (_, index) =>
+        child(index + 1, index < 3 ? 'failed' : 'succeeded'),
+      ),
+    ]);
+    const visibility = new TranscriptVisibilityProjection(store);
+    const maxCellsPerTurn = 4;
+    const [folded] = new TranscriptProjectionWindow(1, maxCellsPerTurn).project(visibility).cells;
+    expect(folded.ptcFoldedChildren?.calls).toBe(2);
+    expect.soft(visibility.cellRevision(folded)).toBeUndefined();
+
+    const view = new TranscriptView(visibility, { maxCellsPerTurn });
+    expect(plain(view)).toContain('8 calls · 3 failed');
+    // Only three failed children are kept. The fourth changes just the folded counts.
+    store.upsert({ id: 'tool:turn-1:child-4', status: 'failed' });
+    expect(plain(view)).toContain('8 calls · 4 failed');
   });
 
   it('keeps the program of visible children when a long turn is folded', () => {
