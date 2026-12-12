@@ -5,7 +5,7 @@ import type {
   TranscriptCellStatus,
   TranscriptUserPresentation,
 } from '../../transcript/model.js';
-import type { TranscriptStore } from '../../transcript/store.js';
+import { isPendingSteer, type TranscriptStore } from '../../transcript/store.js';
 import type { TuiTodoItem } from '../../todo/model.js';
 import { hydrateTuiHistory } from './turn-history-projection.js';
 import { projectHookSystemMessage } from './turn-hook-message-projection.js';
@@ -308,14 +308,9 @@ export class TuiTurnProjection {
   }
 
   private keepPendingSteersTrailing(): void {
+    if (this.transcript.pendingSteerCount === 0) return;
     for (const cell of this.transcript.snapshot()) {
-      if (
-        cell.kind !== 'user' ||
-        cell.userPresentation !== 'pending-steer' ||
-        (cell.status !== 'pending' && cell.status !== 'running')
-      )
-        continue;
-      this.transcript.moveToEnd(cell.id);
+      if (isPendingSteer(cell)) this.transcript.moveToEnd(cell.id);
     }
   }
 

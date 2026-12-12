@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   CURSOR_MARKER,
@@ -21,7 +21,7 @@ import { VirtualTerminal } from '../pi-084-upstream/virtual-terminal.js';
 import { TuiInlinePanelHost } from '../../src/tui/shell/inline-panel.js';
 import { TuiPermissionModePicker } from '../../src/tui/features/interaction/permission-mode-picker.js';
 import { TranscriptView } from '../../src/tui/transcript/view.js';
-import { createTranscriptCell } from '../../src/tui/transcript/model.js';
+import { createTranscriptCell, type TranscriptCell } from '../../src/tui/transcript/model.js';
 import { TranscriptStore } from '../../src/tui/transcript/store.js';
 import { TuiTurnProjection } from '../../src/tui/controller/projection/turn-projection.js';
 
@@ -1421,6 +1421,107 @@ describe('MCode Pi Engine local deltas', () => {
     };
     editor.submit();
     expect(submitted).toBe(pasted);
+  });
+});
+
+describe('pending steer reconciliation', () => {
+  function setup(cells: TranscriptCell[] = []) {
+    const transcript = new TranscriptStore(cells);
+    const projection = new TuiTurnProjection({ transcript, now: () => 10, onChange: () => {} });
+    return { transcript, projection };
+  }
+
+  it.each(['thinking', 'content'] as const)('takes no snapshots during a %s burst without steers', (field) => {
+    const history = Array.from({ length: 3_000 }, (_, i) =>
+      createTranscriptCell({ id: String(i), kind: 'user', status: 'succeeded', content: 'old', createdAtMs: i }),
+    );
+    const { transcript, projection } = setup(history);
+    const delta = { type: 'delta' as const, [field]: 'text' };
+    // Opening a segment independently checks for an earlier question.
+    projection.applyStreamEvent('turn', delta);
+    const snapshot = vi.spyOn(transcript, 'snapshot');
+    for (let i = 0; i < 4_096; i++) {
+      projection.applyStreamEvent('turn', delta);
+      expect(snapshot).not.toHaveBeenCalled();
+    }
+    expect(transcript.cellAt(history.length)?.content).toBe('text'.repeat(4_097));
+  });
+
+  function compareWithFullScan(cells: TranscriptCell[] = []) {
+    const actual = setup(cells);
+    const reference = setup(cells);
+    // Keep the original predicate and snapshot order independent of the store's count.
+    const pending = () => reference.transcript.snapshot().filter((cell) =>
+      cell.kind === 'user' && cell.userPresentation === 'pending-steer' &&
+      (cell.status === 'pending' || cell.status === 'running'),
+    );
+    reference.projection['keepPendingSteersTrailing'] = () => {
+      for (const cell of pending()) reference.transcript.moveToEnd(cell.id);
+    };
+    return (apply: (state: typeof actual) => void) => {
+      apply(actual);
+      apply(reference);
+      expect(actual.transcript.pendingSteerCount).toBe(pending().length);
+      expect(actual.transcript.snapshot()).toEqual(reference.transcript.snapshot());
+      expect(actual.transcript.revision).toBe(reference.transcript.revision);
+    };
+  }
+
+  it('tracks same-length membership changes, reorders, removal and durable replacement', () => {
+    const user = createTranscriptCell({ id: 'a', kind: 'user', status: 'pending', content: 'a', createdAtMs: 1 });
+    const steer = { ...user, id: 'b', userPresentation: 'pending-steer' as const, ephemeral: true };
+    const step = compareWithFullScan([user, steer, { ...user, id: 'anchor' }]);
+    const mutate = (change: (store: TranscriptStore) => void) => {
+      step(({ transcript }) => change(transcript));
+      step(({ projection }) => projection.applyStreamEvent('turn', { type: 'delta' }));
+    };
+    mutate((store) => store.moveToEnd('anchor'));
+    mutate((store) => store.remove('b'));
+    mutate((store) => store.upsert({ id: 'a', userPresentation: 'pending-steer' }));
+    mutate((store) => store.upsert({ id: 'a', status: 'running' }));
+    mutate((store) => store.upsert({ id: 'a', userPresentation: undefined }));
+    mutate((store) => store.upsert({ id: 'a', userPresentation: 'pending-steer' }));
+    mutate((store) => store.upsert({ id: 'a', status: 'succeeded' }));
+    mutate((store) => store.upsert({ id: 'a', status: 'pending' }));
+    mutate((store) => store.upsert({ id: 'a', status: 'failed' }));
+    mutate((store) => store.upsert({ id: 'a', status: 'pending', kind: 'assistant' }));
+    mutate((store) => store.upsert({ id: 'a', kind: 'user' }));
+    mutate((store) => store.upsert(steer));
+    mutate((store) => store.moveBefore('b', 'a'));
+    mutate((store) => store.moveToEnd('b'));
+    mutate((store) => store.queueTextDelta('b', '!'));
+    mutate((store) => store.flushTextDeltas(2));
+    mutate((store) => store.replaceDurableProjection(() => {
+      store.upsert(user);
+      store.upsert({ ...user, id: 'anchor' });
+    }));
+    mutate((store) => store.clear());
+  });
+
+  it('matches the full scan through tools, questions, runtime acceptance, cancellation and rewind', () => {
+    const step = compareWithFullScan();
+    step(({ projection }) => projection.projectOptimisticUserMessage('a', 'first', 1));
+    step(({ projection }) => projection.acceptOptimisticUserMessage('a', 'turn', 2, 'runtime-message'));
+    step(({ projection }) => projection.applyStreamEvent('turn', { type: 'delta', thinking: 'plan' }));
+    step(({ projection }) => projection.projectOptimisticUserMessage('b', 'second', 3, [], 'pending-steer'));
+    step(({ projection }) => projection.acceptOptimisticUserMessage('b', 'turn', 4, 'runtime-message'));
+    step(({ transcript }) => transcript.upsert({
+      id: 'question', kind: 'question', turnId: 'turn', status: 'pending', content: 'Choose', createdAtMs: 8,
+    }));
+    for (const status of ['running', 'completed']) {
+      step(({ projection }) => projection.applyStreamEvent('turn', {
+        type: 'delta', timestamp: 6, toolCalls: [{ id: 'read', name: 'Read', status }],
+      }));
+    }
+    step(({ transcript }) => transcript.upsert({ id: 'question', status: 'resolved' }));
+    step(({ projection }) => projection.applyStreamEvent('turn', {
+      type: 'message', message: { role: 'user', id: 'accepted', content: 'first' },
+    }));
+    step(({ projection }) => projection.applyStreamEvent('turn', { type: 'delta', content: 'answer' }));
+    step(({ projection }) => projection.markTurn('turn', 'cancelled', 10));
+    step(({ projection }) => projection.projectOptimisticUserMessage('c', 'third', 11));
+    step(({ projection }) => projection.acceptOptimisticUserMessage('c', 'turn', 12, 'runtime-message'));
+    step(({ projection }) => projection.applyStreamEvent('turn', { type: 'messages-rewound', messageIds: [] }));
   });
 });
 
